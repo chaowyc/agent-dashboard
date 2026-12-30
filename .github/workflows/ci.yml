@@ -1,0 +1,195 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Core (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+        python-version: ["3.9", "3.12"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check all Python & JavaScript syntax
+        run: |
+          python - <<'PY'
+          import py_compile, subprocess
+          files = subprocess.check_output(["git", "ls-files", "*.py"], text=True).splitlines()
+          assert len(files) >= 65, f"Unexpectedly few Python files: {len(files)}"
+          for f in files:
+              py_compile.compile(f, doraise=True)
+          print(f"Compiled {len(files)} Python files successfully.")
+          PY
+          js_count=0
+          while IFS= read -r jf; do
+            node --check "$jf"
+            js_count=$((js_count + 1))
+          done < <(git ls-files '*.js' '*.mjs')
+          echo "Syntax-checked ${js_count} JS/MJS files."
+
+      - name: Scan all tracked files for leaked credentials
+        run: |
+          python - <<'PY'
+          import pathlib, re, subprocess
+          RULES = [
+              ("private_key", re.compile(r"BEGIN [A-Z ]*PRIVATE KEY")),
+              ("openai_key", re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{24,}\b")),
+              ("google_api_key", re.compile(r"\bAIza[A-Za-z0-9_-]{28,}\b")),
+              ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{24,}\b")),
+              ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{24,}\b")),
+              ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+              ("feishu_real_id", re.compile(r"\b(?:cli|ou|oc)_[0-9a-f]{16,32}\b")),
+          ]
+          SYNTHETIC_MARKERS = (
+              "synthetic",
+              "dummy",
+              "fake",
+              "test",
+              "demo",
+              "example",
+              "shouldnotleak",
+              "ephemeral",
+              "secretov",
+              "000000",
+              "1234567890",
+          )
+          hits = []
+          for f in subprocess.check_output(["git", "ls-files"], text=True).splitlines():
+              p = pathlib.Path(f)
+              if not p.is_file():
+                  continue
+              for idx, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
+                  for category, pat in RULES:
+                      for m in pat.finditer(line):
+                          tok_lo = m.group(0).lower()
+                          if any(marker in tok_lo for marker in SYNTHETIC_MARKERS):
+                              continue
+                          # Print ONLY file, line number, and credential category (never echo token value to CI logs)
+                          hits.append(f"{f}:{idx} [{category}]")
+          if hits:
+              raise SystemExit("Potential live credential detected (values omitted):\n" + "\n".join(hits))
+          print("Full-repo credential scan passed (0 non-synthetic matches).")
+          PY
+
+      - name: Run core Python unit & integration tests
+        run: |
+          python -m unittest discover -s tests -v
+
+      - name: Run Node frontend & plugin tests
+        run: |
+          node --test tests/test_stats_refresh.mjs tests/test_mcp_bridge.mjs tests/test_fingerprint.mjs integrations/feishu/deepseek/plugin.test.js
+
+      - name: Build wheel, assert package contents & verify out-of-repo Stop hook
+        run: |
+          python -m pip install --upgrade pip wheel setuptools
+          python -m pip wheel --no-deps -w dist .
+          python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, got {wheels}"
+          whl = wheels[0]
+          assert "agy_dashboard-0.1.0-" in whl and "UNKNOWN" not in whl, f"Bad wheel name: {whl}"
+          with zipfile.ZipFile(whl) as zf:
+              names = set(zf.namelist())
+          assert "agy_dashboard/__main__.py" in names
+          assert "agy_dashboard/hooks.py" in names
+          assert "agy_dashboard/fingerprints/baselines.json" in names
+          assert "agy_dashboard/static/index.html" in names
+          py_mods = [n for n in names if n.startswith("agy_dashboard/") and n.endswith(".py")]
+          static_assets = [n for n in names if n.startswith("agy_dashboard/static/")]
+          assert len(py_mods) >= 33, f"Missing Python modules in wheel: {len(py_mods)}"
+          assert len(static_assets) >= 16, f"Missing static assets in wheel: {len(static_assets)}"
+          print(f"Verified wheel {whl}: {len(py_mods)} py modules, {len(static_assets)} static files.")
+          PY
+          python -m pip install --no-deps dist/*.whl
+          cd /tmp
+          agy-dashboard --version
+          agy-dashboard --help
+          python -m agy_dashboard.hooks --dry-run --hooks-file /tmp/ci-test-hooks.json
+          python -m agy_dashboard.hooks --apply --hooks-file /tmp/ci-test-hooks.json
+          python -m agy_dashboard.hooks --uninstall --hooks-file /tmp/ci-test-hooks.json
+
+  feishu:
+    name: Feishu Bridge (${{ matrix.os }}, Python 3.12)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install official Feishu SDK (`lark-oapi`)
+        run: |
+          python -m pip install --upgrade pip "lark-oapi>=1.4.0"
+
+      - name: Run full Feishu runtime smoke & native adapter tests (0 skipped)
+        run: |
+          python - <<'PY'
+          import unittest
+          suite = unittest.defaultTestLoader.discover("integrations/feishu", pattern="test_*.py")
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not res.wasSuccessful() or res.testsRun < 45 or len(res.skipped) > 0:
+              raise SystemExit(
+                  f"Feishu suite failed or had unexpected skips: run={res.testsRun} skipped={len(res.skipped)}"
+              )
+          PY
+
+  windows-guard:
+    name: Windows WSL2 Boundary Guard
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12 & Node.js 22
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify clean CLI help/version, WSL2 error message & Node tests on win32
+        shell: bash
+        run: |
+          python dashboard.py --version
+          python dashboard.py --help
+          set +e
+          out="$(python dashboard.py --cli --no-quota 2>&1)"
+          rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -eq 2
+          echo "$out" | grep -q "WSL2"
+          node --test integrations/feishu/deepseek/plugin.test.js

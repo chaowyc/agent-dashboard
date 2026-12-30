@@ -1,0 +1,1385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Agent 资源看板</title>
+  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/css/mcp_bridge.css" />
+  <link rel="stylesheet" href="/css/fingerprint.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header & Page Switcher -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-logo">⚡</div>
+          <div>
+            <div class="brand-title-row">
+              <h1>Agent 资源看板</h1>
+              <span id="live-pill" class="live-pill"><span class="pulse-dot"></span>LIVE</span>
+            </div>
+            <p class="brand-sub" id="header-meta">正在加载本地多 Agent 会话与 Colab 算力数据…</p>
+            <p class="brand-sub" id="stats-refresh-status"></p>
+          </div>
+        </div>
+
+        <!-- Top-Level Page Navigation Tabs -->
+        <nav class="page-nav" id="page-nav" aria-label="监控视图切换">
+          <button data-page="token" class="page-tab active">
+            <span class="page-tab-icon">⚡</span>
+            <span>Antigravity</span>
+            <span class="page-tab-badge" id="tab-badge-token">—</span>
+          </button>
+          <button data-page="vertex" class="page-tab">
+            <span class="page-tab-icon">☁️</span>
+            <span>Vertex AI</span>
+            <span class="page-tab-badge badge-amber" id="tab-badge-vertex">—</span>
+          </button>
+          <button data-page="aistudio" class="page-tab">
+            <span class="page-tab-icon">🔑</span>
+            <span>AI Studio</span>
+            <span class="page-tab-badge badge-teal" id="tab-badge-aistudio">—</span>
+          </button>
+          <button data-page="codex" class="page-tab">
+            <span class="page-tab-icon">🤖</span>
+            <span>Codex</span>
+            <span class="page-tab-badge badge-indigo" id="tab-badge-codex">—</span>
+          </button>
+          <button data-page="deepseek" class="page-tab">
+            <span class="page-tab-icon">🐋</span>
+            <span>DeepSeek</span>
+            <span class="page-tab-badge badge-cyan" id="tab-badge-deepseek">—</span>
+          </button>
+          <button data-page="colab" class="page-tab">
+            <span class="page-tab-icon">🖥️</span>
+            <span>Colab GPU</span>
+            <span class="page-tab-badge badge-emerald" id="tab-badge-colab">—</span>
+          </button>
+          <button data-page="projects" class="page-tab">
+            <span class="page-tab-icon">📁</span>
+            <span>项目总账</span>
+            <span class="page-tab-badge badge-purple" id="tab-badge-projects">—</span>
+          </button>
+          <button data-page="review" class="page-tab">
+            <span class="page-tab-icon">📝</span>
+            <span>对话回顾</span>
+            <span class="page-tab-badge badge-sky" id="tab-badge-review">—</span>
+          </button>
+          <button type="button" data-page="mcp-bridge" class="page-tab">MCP 桥接</button>
+          <button type="button" data-page="fingerprint" class="page-tab">
+            <span class="page-tab-icon">🔍</span>
+            <span>模型验真</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="topbar-controls">
+        <div class="seg-group" id="window-tabs" title="时间统计窗口（同时作用于 Token 统计与 Colab CCU 账单）">
+          <button data-win="1h" class="seg-btn">1小时</button>
+          <button data-win="5h" class="seg-btn active">5小时 <span class="seg-tag">5h限额</span></button>
+          <button data-win="24h" class="seg-btn">24小时</button>
+          <button data-win="7d" class="seg-btn">7天 <span class="seg-tag">周限额</span></button>
+          <button data-win="all" class="seg-btn">全部</button>
+        </div>
+
+        <div class="seg-group" id="metric-tabs" title="切换 Token 排序与图表统计口径">
+          <button data-metric="weighted" class="seg-btn active">等效配额权重</button>
+          <button data-metric="billable" class="seg-btn">未缓存+输出</button>
+          <button data-metric="gross" class="seg-btn">总吞吐 Token</button>
+        </div>
+
+        <div class="refresh-controls">
+          <div class="rc-widget away-widget" id="away-header-widget">
+            <button type="button" id="btn-away-toggle" class="away-main-btn" title="按下切换「离开一会」模式：自动开启防休眠、校准 Remote 隧道与飞书强提醒">
+              <span class="away-dot" id="away-dot"></span>
+              <span class="away-label" id="away-label">🏃 离开一会</span>
+            </button>
+            <button type="button" id="btn-away-detail" class="away-caret-btn" title="查看离开模式自检清单、强提醒规则与操作面板">▾</button>
+            <div id="away-popover" class="rc-popover away-popover" hidden>
+              <div class="rc-pop-head">
+                <div class="rc-pop-title-wrap">
+                  <span class="rc-pop-title">🛡️ 离开一会 · 离席托管模式</span>
+                  <span class="rc-pop-badge" id="away-pop-badge">待命</span>
+                </div>
+                <div class="rc-pop-head-actions">
+                  <button type="button" id="btn-away-refresh" class="btn-mini" title="立即重新体检电源、防休眠、Remote 与飞书">🔍 自检</button>
+                  <button type="button" id="btn-away-pop-close" class="btn-mini" title="关闭详情面板">✕</button>
+                </div>
+              </div>
+              <div id="away-msg" class="rc-msg" hidden></div>
+              <div id="away-pop-body" class="rc-pop-body">
+                <div class="rc-empty">正在读取离开模式状态…</div>
+              </div>
+              <div class="rc-pop-guard-row away-opts-row">
+                <label class="rc-opt-chk" title="发现工具权限/执行确认时，2.5s 内发红色强提醒卡片并附批准/拒绝按钮">
+                  <input type="checkbox" id="away-opt-strong-notify" checked />
+                  <span>🚨 待确认飞书强提醒</span>
+                </label>
+                <label class="rc-opt-chk" title="同一待审批超时未处理时的重复催办间隔">
+                  <span>催办</span>
+                  <select id="away-opt-repeat-sec" class="ctrl-select away-opt-select">
+                    <option value="60">每 60s</option>
+                    <option value="120" selected>每 120s</option>
+                    <option value="300">每 300s</option>
+                  </select>
+                </label>
+                <label class="rc-opt-chk" title="离开期间是否强制保持 Remote 隧道一直后台在线（默认关闭，推荐在飞书按需点「连接 Remote」，用完再断开）">
+                  <input type="checkbox" id="away-opt-auto-heal" />
+                  <span>🔄 后台保活 Remote</span>
+                </label>
+              </div>
+              <div class="rc-pop-foot">
+                <button type="button" id="btn-away-pop-toggle" class="btn-secondary rc-pop-action">🏃 开启离开一会模式</button>
+                <button type="button" id="btn-away-pop-check" class="btn-mini rc-pop-restart" title="执行出发前检查并更新报告">🔍 立即体检</button>
+              </div>
+            </div>
+          </div>
+          <div class="rc-widget" id="rc-header-widget">
+            <button type="button" id="btn-rc-detail" class="rc-status-btn" title="查看 agy remote-control 守护进程详情、Launchd 状态与日志">
+              <span class="rc-dot" id="rc-dot"></span>
+              <span class="rc-label" id="rc-label">Remote: 检测中</span>
+              <span class="rc-caret">▾</span>
+            </button>
+            <button type="button" id="btn-rc-toggle" class="rc-switch-btn" title="开启或关闭 agy remote-control 远程访问守护进程" disabled>—</button>
+            <div id="rc-popover" class="rc-popover" hidden>
+              <div class="rc-pop-head">
+                <div class="rc-pop-title-wrap">
+                  <span class="rc-pop-title">📡 <code>agy remote-control</code> 守护进程</span>
+                  <span class="rc-pop-badge" id="rc-pop-badge">检测中</span>
+                </div>
+                <div class="rc-pop-head-actions">
+                  <button type="button" id="btn-rc-refresh" class="btn-mini" title="立即重新探测 remote-control 状态">↻ 刷新</button>
+                  <button type="button" id="btn-rc-pop-close" class="btn-mini" title="关闭详情面板">✕</button>
+                </div>
+              </div>
+              <div id="rc-msg" class="rc-msg" hidden></div>
+              <div id="rc-pop-body" class="rc-pop-body">
+                <div class="rc-empty">正在读取守护进程状态…</div>
+              </div>
+              <div class="rc-pop-guard-row">
+                <label class="rc-opt-chk" title="检测到 WebChannel 断连或认证暂失时在后台自动停启重连（默认关闭，推荐按需手动连接以防频繁重连触发限流；开启后连续 5 次失败自动熔断）">
+                  <input type="checkbox" id="rc-opt-autoreconnect" />
+                  <span>🔄 断连自动重连（默认关·防限流）</span>
+                </label>
+                <label class="rc-opt-chk" title="自动重连恢复在线或触发连续失败熔断时，通过飞书机器人推送提醒">
+                  <input type="checkbox" id="rc-opt-feishu-notify" checked />
+                  <span>📨 飞书通知恢复/熔断</span>
+                </label>
+              </div>
+              <div class="rc-pop-options">
+                <label class="rc-opt-chk" title="启动时附加 --session 参数绑定当前会话">
+                  <input type="checkbox" id="rc-opt-session" />
+                  <span>--session</span>
+                </label>
+                <input type="text" id="rc-opt-name" class="search-input rc-opt-name" placeholder="可选 --name 实例名（默认自动）" maxlength="64" />
+              </div>
+              <div class="rc-pop-foot">
+                <button type="button" id="btn-rc-pop-toggle" class="btn-secondary rc-pop-action">检测中…</button>
+                <button type="button" id="btn-rc-pop-restart" class="btn-mini rc-pop-restart" hidden title="执行 stop 后重新 start 恢复云端 WebChannel 连接">↻ 重启重连</button>
+                <button type="button" id="btn-rc-pop-reset-breaker" class="btn-mini rc-pop-reset-breaker" hidden title="清除连续失败熔断保护并立即重连">⚡ 重置熔断</button>
+                <button type="button" id="btn-rc-pop-stop" class="btn-mini rc-pop-force-stop" hidden title="强制执行 agy remote-control stop 清理残留进程/Launchd">强制停止</button>
+              </div>
+            </div>
+          </div>
+          <div class="rc-widget fb-widget" id="fb-header-widget">
+            <button type="button" id="btn-fb-detail" class="rc-status-btn" title="查看 agy-feishu-bridge 飞书桥接守护进程状态、WebSocket 与会话">
+              <span class="rc-dot" id="fb-dot"></span>
+              <span class="rc-label" id="fb-label">飞书: 检测中</span>
+              <span class="rc-caret">▾</span>
+            </button>
+            <button type="button" id="btn-fb-toggle" class="rc-switch-btn" title="开启、关闭或重启 agy-feishu-bridge 守护进程" disabled>—</button>
+            <div id="fb-popover" class="rc-popover fb-popover" hidden>
+              <div class="rc-pop-head">
+                <div class="rc-pop-title-wrap">
+                  <span class="rc-pop-title">🤖 飞书远程桥接 <code>agy-feishu</code></span>
+                  <span class="rc-pop-badge" id="fb-pop-badge">检测中</span>
+                </div>
+                <div class="rc-pop-head-actions">
+                  <button type="button" id="btn-fb-refresh" class="btn-mini" title="立即刷新飞书桥接状态与会话">↻ 刷新</button>
+                  <button type="button" id="btn-fb-pop-close" class="btn-mini" title="关闭详情面板">✕</button>
+                </div>
+              </div>
+              <div id="fb-msg" class="rc-msg" hidden></div>
+              <div id="fb-pop-body" class="rc-pop-body">
+                <div class="rc-empty">正在读取飞书桥接状态…</div>
+              </div>
+              <div class="rc-pop-foot">
+                <button type="button" id="btn-fb-pop-toggle" class="btn-secondary rc-pop-action">检测中…</button>
+                <button type="button" id="btn-fb-pop-restart" class="btn-mini rc-pop-restart" hidden title="重启 agy-feishu-bridge LaunchAgent">↻ 重启</button>
+              </div>
+            </div>
+          </div>
+          <select id="refresh-interval" class="ctrl-select" title="自动刷新间隔">
+            <option value="5000" selected>每 5s 刷新</option>
+            <option value="15000">每 15s 刷新</option>
+            <option value="30000">每 30s 刷新</option>
+            <option value="0">暂停自动刷新</option>
+          </select>
+          <button id="btn-refresh-quota" class="btn-secondary" title="立即同步 agy usage 配额与 Colab 云端 CCU / 显卡遥测">
+            ↻ 立即同步云端
+          </button>
+          <button id="btn-mobile-pair" class="btn-secondary" title="查看 Tailscale 手机端配对二维码、WebSocket 地址与 Bearer Token">
+            📱 手机配对
+          </button>
+          <button id="btn-notify-toggle" class="btn-secondary btn-notify" title="开启浏览器桌面推送告警（断连/空烧/低 CCU/高上下文，10分钟防抖）">
+            🔔 通知: 关
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <section class="activity-strip" aria-label="实时任务状态" id="activity-strip">
+      <details data-activity="online"><summary>在线主会话 <strong>—</strong></summary><div></div></details>
+      <details data-activity="workers"><summary>执行中子代理 <strong>—</strong></summary><div></div></details>
+      <details data-activity="commands"><summary>后台命令 · Codex <strong>—</strong></summary><div></div></details>
+      <details data-activity="approvals"><summary>待审批会话 <strong>—</strong></summary><div></div></details>
+      <details data-activity="recent"><summary>仅近期活跃 <strong>—</strong></summary><div></div></details>
+    </section>
+
+    <!-- Unattended Away Mode Active Status Banner -->
+    <section id="away-status-banner" class="away-banner" hidden aria-live="polite"></section>
+
+    <!-- Real-Time Pending Tool Confirmation Banner (Global Sticky Alert) -->
+    <section id="global-approval-banner" class="approval-banner" hidden aria-live="assertive"></section>
+
+    <!-- =========================================================
+         PAGE 1: AGY LLM TOKEN & THREADS VIEW
+         ========================================================= -->
+    <main id="page-token" class="page-view">
+      <!-- Account LLM Quota Section -->
+      <section class="quota-section" id="quota-section">
+        <div class="section-label-row">
+          <span class="section-label">账户模型配额余量 (<code>agy usage</code>)</span>
+          <span class="quota-meta" id="quota-meta">正在后台同步账户配额…</span>
+        </div>
+        <div class="quota-grid" id="quota-grid">
+          <div class="quota-card skeleton">正在读取 Gemini / Claude 配额池…</div>
+        </div>
+        <div class="quota-capacity-grid" id="quota-capacity-grid" hidden></div>
+        <div class="sub-value-bar" id="sub-value-bar" hidden></div>
+      </section>
+
+      <!-- Token Diagnostic Alerts -->
+      <section class="diag-section" id="diag-token-section" hidden></section>
+
+      <!-- Token Summary KPI Cards -->
+      <section class="kpi-grid" id="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">窗口等效配额消耗 <span class="info-hint" title="按模型档位与计费比折算：未缓存输入×1 + 缓存读取×0.1 + 输出/思考×5">ⓘ</span></div>
+          <div class="kpi-value" id="kpi-weighted">—</div>
+          <div class="kpi-sub" id="kpi-pool-split">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">未命中缓存输入 (Uncached In)</div>
+          <div class="kpi-value warn-text" id="kpi-in">—</div>
+          <div class="kpi-sub" id="kpi-in-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 (Cache Read)</div>
+          <div class="kpi-value" id="kpi-cache">—</div>
+          <div class="kpi-sub" id="kpi-cache-hit">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">输出与思考 (Output + Thinking)</div>
+          <div class="kpi-value accent-text" id="kpi-out">—</div>
+          <div class="kpi-sub" id="kpi-calls">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">并行活跃终端驻留上下文</div>
+          <div class="kpi-value" id="kpi-active-ctx">—</div>
+          <div class="kpi-sub" id="kpi-active-cnt">—</div>
+        </div>
+      </section>
+
+      <!-- Token Charts Row -->
+      <section class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>分时 Token 消耗趋势（按主终端堆叠）</h2>
+              <p class="panel-sub" id="timeline-sub">展示各时间片内消耗最高的终端会话</p>
+            </div>
+            <div class="legend-row" id="timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>模型与配额池拆解</h2>
+              <p class="panel-sub">区分 Gemini 与 Claude/GPT 限额池 · 附同模型 API 等值参考价（订阅已包含，非额外扣费）</p>
+            </div>
+          </div>
+          <div class="model-list" id="model-list"></div>
+        </div>
+      </section>
+
+      <!-- Threads Table -->
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>各 AGY Thread 消耗排行 <span class="muted-note">（含派生的 Subagent / Swarm 子会话汇总，点击行展开明细）</span></h2>
+            <div class="filter-pills" id="filter-pills">
+              <button data-filter="all" class="pill active">全部会话</button>
+              <button data-filter="active" class="pill">仅活跃终端</button>
+              <button data-filter="subagents" class="pill">含子代理/Swarm</button>
+              <button data-filter="bloated" class="pill">高上下文 (&ge;150K)</button>
+              <button data-filter="gpu" class="pill">绑定 GPU</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <select id="share-pool-mode" class="ctrl-select" title="占比分母选择">
+              <option value="total" selected>占全局总消耗 %</option>
+              <option value="gemini">占 Gemini 池消耗 %</option>
+              <option value="claude">占 Claude/GPT 池 %</option>
+            </select>
+            <input type="search" id="search-input" class="search-input" placeholder="搜索终端名 / 目录 / 模型 / ID…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table">
+            <thead>
+              <tr>
+                <th data-sort="title" class="sortable">终端 Thread</th>
+                <th data-sort="workspace" class="sortable">工作区目录</th>
+                <th data-sort="share" class="sortable active-sort desc">消耗占比 ↓</th>
+                <th data-sort="weighted" class="sortable num">等效消耗</th>
+                <th data-sort="in_tokens" class="sortable num">未缓存输入</th>
+                <th data-sort="cache_tokens" class="sortable num">缓存读取 (命中率)</th>
+                <th data-sort="out_tokens" class="sortable num">输出/思考</th>
+                <th data-sort="cost" class="sortable num" title="按同模型 Vertex / Claude API 公开单价估算的等值参考价值（订阅已包含，非实际扣费）">API 等值</th>
+                <th data-sort="context" class="sortable num">当前单步上下文</th>
+                <th data-sort="calls" class="sortable num">LLM 步数</th>
+                <th data-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="threads-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 2: COLAB GPU & CCU COMMAND CENTER VIEW
+         ========================================================= -->
+    <main id="page-colab" class="page-view" hidden>
+      <!-- Colab Top Status Banner -->
+      <section class="quota-section">
+        <div class="section-label-row colab-head-row">
+          <div class="colab-title-group">
+            <span class="section-label">🖥️ Google Colab 算力账户与美区网络状态 (<code>colab usage / sessions</code>)</span>
+            <span class="tunnel-pill" id="colab-tunnel-pill">US 10808 检测中</span>
+            <span class="tunnel-pill" id="colab-slots-pill" title="账户级 Colab 并发槽位与 A100 High-RAM 配额上限">并发槽位 —/5</span>
+            <span class="entitle-note" id="colab-entitle-note"></span>
+          </div>
+          <div class="colab-head-right">
+            <span class="quota-meta" id="colab-meta">正在后台同步 Colab 实例与显卡遥测…</span>
+          </div>
+        </div>
+
+        <!-- 5 Colab CCU & Fleet KPI Cards -->
+        <div class="kpi-grid colab-kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">CCU 算力单元余额</div>
+            <div class="kpi-value" style="color:#34d399" id="colab-ccu-bal">—</div>
+            <div class="kpi-sub" id="colab-ccu-obs">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">实时燃烧速率 (Burn Rate)</div>
+            <div class="kpi-value warn-text" id="colab-ccu-rate">—</div>
+            <div class="kpi-sub" id="colab-ccu-daily">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">预计可用续航 (Runway)</div>
+            <div class="kpi-value" id="colab-ccu-runway-val">—</div>
+            <div class="kpi-sub" id="colab-ccu-runway-sub">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label" id="colab-win-ccu-label">5小时窗口已耗 CCU</div>
+            <div class="kpi-value" style="color:#c084fc" id="colab-win-ccu">—</div>
+            <div class="kpi-sub" id="colab-win-ccu-sub">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">在线集群显存与算力利用率</div>
+            <div class="kpi-value accent-text" id="colab-vram-sum">—</div>
+            <div class="kpi-sub" id="colab-gpu-util-avg">—</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Colab Diagnostic Alerts -->
+      <section class="diag-section" id="diag-colab-section" hidden></section>
+
+      <!-- Live GPU Instances Matrix -->
+      <section class="panel" id="colab-vms-panel">
+        <div class="panel-header">
+          <div>
+            <h2>在线 Colab GPU 实例实时遥测 <span class="muted-note" id="colab-active-sub">（并发采集 nvidia-smi 显存 / 利用率 / 功耗 / Google Drive 挂载 / 保活连接）</span></h2>
+          </div>
+        </div>
+        <div class="colab-vms-grid" id="colab-vms-grid"></div>
+      </section>
+
+      <!-- Agent Colab 6-Stage Lifecycle Tracker -->
+      <section class="panel lifecycle-panel" id="colab-lifecycle-panel">
+        <div class="table-toolbar lifecycle-toolbar">
+          <div class="toolbar-left">
+            <h2>Agent Colab GPU 全生命周期 <span class="muted-note" id="colab-jobs-meta">（1 申请 GPU → 2 获取&amp;启动 → 3 中途同步 → 4 实验结束 → 5 最终同步 → 6 释放 GPU）</span></h2>
+            <div class="filter-pills" id="colab-job-filter-pills">
+              <button data-job-filter="all" class="pill active">全部任务</button>
+              <button data-job-filter="live" class="pill">进行中 / 排队</button>
+              <button data-job-filter="hold" class="pill">暖保留 / 告警</button>
+              <button data-job-filter="ended" class="pill">已结束</button>
+            </div>
+            <div class="filter-pills" id="colab-job-scope-pills" title="仅浏览当前时间窗口及进行中任务，或查看全部持久化状态记录">
+              <button data-job-scope="window" class="pill active">当前窗口+进行中</button>
+              <button data-job-scope="all" class="pill">全部记录</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="colab-job-search" class="search-input" placeholder="搜索会话 / run_id / 项目 / GPU / 阶段…" />
+          </div>
+        </div>
+        <div class="lifecycle-jobs-list" id="colab-jobs-list"></div>
+      </section>
+
+      <!-- CCU Charts Row (Full-size matching Token Charts) -->
+      <section class="charts-grid" id="ccu-analytics-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>分时 CCU 消耗趋势（按关联 AGY 终端堆叠）</h2>
+              <p class="panel-sub">综合在线实例与历史已结束会话，展示各时间片的 CCU 燃烧分布</p>
+            </div>
+            <div class="legend-row" id="ccu-timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="ccu-timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>各项目终端 &amp; 卡型 CCU 账单拆解</h2>
+              <p class="panel-sub">定位当前时间窗口内消耗最多算力单元的项目与显卡型号</p>
+            </div>
+          </div>
+          <div class="model-list" id="ccu-breakdown-list"></div>
+        </div>
+      </section>
+
+      <!-- Historical Colab Sessions Table -->
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>历史已结束的 Colab 会话账单明细 <span class="muted-note" id="colab-hist-meta">（解析自 <code>~/.config/colab-cli/history/*.jsonl</code>）</span></h2>
+            <div class="filter-pills" id="colab-hist-filter-pills">
+              <button data-colab-filter="all" class="pill active">全部会话</button>
+              <button data-colab-filter="subscription" class="pill">订阅通道终端</button>
+              <button data-colab-filter="vertex" class="pill">Vertex AI 终端</button>
+              <button data-colab-filter="aistudio" class="pill">AI Studio 终端</button>
+              <button data-colab-filter="codex" class="pill">Codex 终端</button>
+              <button data-colab-filter="deepseek" class="pill">DeepSeek 终端</button>
+            </div>
+            <div class="filter-pills" id="colab-hist-scope-pills" title="仅浏览当前时间窗口，或独立查看全库历史记录">
+              <button data-hist-scope="window" class="pill active">仅当前窗口</button>
+              <button data-hist-scope="all" class="pill">全部历史</button>
+            </div>
+            <button id="btn-colab-hide-zero" class="pill active" title="过滤耗时 0s 的 session recreate 微快照，专注实际运行会话">隐藏 0s 重建</button>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="colab-hist-search" class="search-input" placeholder="搜索会话名 / 终端 / 卡型…" />
+          </div>
+        </div>
+        <div class="table-scroll">
+          <table class="threads-table">
+            <thead>
+              <tr>
+                <th>会话名 (-s)</th>
+                <th>关联 AGY 终端</th>
+                <th>硬件规格</th>
+                <th class="num">运行时长</th>
+                <th class="num">估算消耗 (CCU/h)</th>
+                <th class="num">代码执行 / 文件操作</th>
+                <th>Google Drive 状态</th>
+                <th>结束原因</th>
+                <th class="num">结束时间</th>
+              </tr>
+            </thead>
+            <tbody id="colab-history-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 3: VERTEX AI (ADC) TOKEN CONSUMPTION VIEW
+         ========================================================= -->
+    <main id="page-vertex" class="page-view" hidden>
+      <section class="quota-section">
+        <div class="section-label-row">
+          <span class="section-label">Vertex AI 按量计费通道 (<code>authMethod=adc</code>) · 与订阅配额完全隔离统计</span>
+          <span class="quota-meta" id="vtx-project-meta">正在识别 GCP Quota Project…</span>
+        </div>
+        <div class="quota-grid" id="vtx-billing-grid">
+          <div class="quota-card skeleton">正在汇总 Vertex AI 账单与项目通道状态…</div>
+        </div>
+      </section>
+
+      <!-- Vertex AI Diagnostic Alerts -->
+      <section class="diag-section" id="diag-vertex-section" hidden></section>
+
+      <!-- Vertex AI Summary KPI Cards (100% aligned with Subscription KPIs) -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">窗口等效消耗 <span class="info-hint" title="按模型档位与计费比折算：未缓存输入×1 + 缓存读取×0.1 + 输出/思考×5">ⓘ</span></div>
+          <div class="kpi-value" id="vtx-kpi-weighted">—</div>
+          <div class="kpi-sub" id="vtx-kpi-pool-split">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">未命中缓存输入 (Uncached In)</div>
+          <div class="kpi-value warn-text" id="vtx-kpi-in">—</div>
+          <div class="kpi-sub" id="vtx-kpi-in-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 (Cache Read)</div>
+          <div class="kpi-value" id="vtx-kpi-cache">—</div>
+          <div class="kpi-sub" id="vtx-kpi-cache-hit">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">输出与思考 (Output + Thinking)</div>
+          <div class="kpi-value accent-text" id="vtx-kpi-out">—</div>
+          <div class="kpi-sub" id="vtx-kpi-calls">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">并行活跃终端驻留上下文</div>
+          <div class="kpi-value" id="vtx-kpi-active-ctx">—</div>
+          <div class="kpi-sub" id="vtx-kpi-active-cnt">—</div>
+        </div>
+      </section>
+
+      <!-- Vertex AI Charts Row -->
+      <section class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>分时 Token 消耗趋势（按主终端堆叠）</h2>
+              <p class="panel-sub" id="vtx-timeline-sub">仅统计通过 Vertex AI (ADC) 发起的模型调用</p>
+            </div>
+            <div class="legend-row" id="vtx-timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="vtx-timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>模型分布与参考费用拆解</h2>
+              <p class="panel-sub">按 Vertex AI Global 标准单价估算（Argon/Carbon $4/$0.2/$20 · Neon $3/$0.15/$15 · Hydrogen $1.5/$0.075/$7.5 / 1M）</p>
+            </div>
+          </div>
+          <div class="model-list" id="vtx-model-list"></div>
+        </div>
+      </section>
+
+      <!-- Vertex AI Threads Table -->
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>各 Vertex AI Thread 消耗排行 <span class="muted-note">（含子会话汇总，点击行展开模型/子代理明细与恢复命令）</span></h2>
+            <div class="filter-pills" id="vtx-filter-pills">
+              <button data-vtx-filter="all" class="pill active">全部会话</button>
+              <button data-vtx-filter="active" class="pill">仅活跃终端</button>
+              <button data-vtx-filter="subagents" class="pill">含子代理/Swarm</button>
+              <button data-vtx-filter="bloated" class="pill">高上下文 (&ge;150K)</button>
+              <button data-vtx-filter="gpu" class="pill">绑定 GPU</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <select id="vtx-share-pool-mode" class="ctrl-select" title="占比分母选择">
+              <option value="total" selected>占 Vertex 总消耗 %</option>
+              <option value="gemini">占 Gemini 池消耗 %</option>
+              <option value="claude">占 Claude/GPT 池 %</option>
+            </select>
+            <input type="search" id="vtx-search-input" class="search-input" placeholder="搜索终端名 / Project / 目录 / 模型 / ID…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table" id="vtx-threads-table">
+            <thead>
+              <tr>
+                <th data-vtx-sort="title" class="sortable">终端 Thread</th>
+                <th data-vtx-sort="workspace" class="sortable">Project / 目录</th>
+                <th data-vtx-sort="share" class="sortable active-sort desc">消耗占比 ↓</th>
+                <th data-vtx-sort="weighted" class="sortable num">等效消耗</th>
+                <th data-vtx-sort="in_tokens" class="sortable num">未缓存输入</th>
+                <th data-vtx-sort="cache_tokens" class="sortable num">缓存读取 (命中率)</th>
+                <th data-vtx-sort="out_tokens" class="sortable num">输出/思考</th>
+                <th data-vtx-sort="cost" class="sortable num">参考费用</th>
+                <th data-vtx-sort="context" class="sortable num">当前单步上下文</th>
+                <th data-vtx-sort="calls" class="sortable num">LLM 步数</th>
+                <th data-vtx-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="vtx-threads-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 4: GOOGLE AI STUDIO (GEMINI API KEY) VIEW
+         ========================================================= -->
+    <main id="page-aistudio" class="page-view" hidden>
+      <section class="quota-section">
+        <div class="section-label-row colab-head-row">
+          <div class="colab-title-group">
+            <span class="section-label">🔑 Google AI Studio 按 Key 通道 (<code>authMethod=gemini_api_key</code>) · 与订阅限额 / Vertex AI 完全隔离</span>
+            <span class="tunnel-pill ais-status-pill is-standby" id="ais-status-pill">待命</span>
+          </div>
+          <div class="ais-head-right">
+            <span class="quota-meta" id="ais-meta">正在检测 AGY CLI AI Studio 会话与配置状态…</span>
+            <div class="seg-group ais-tier-tabs" id="ais-tier-toggle" title="切换 Google AI Studio 计费档位显示口径（Paid Tier 为默认按量单价；Free Tier 显示 $0 免费额度并保留 Paid 等值参考）">
+              <button data-ais-tier="paid" class="seg-btn active">Paid Tier 计费</button>
+              <button data-ais-tier="free" class="seg-btn">Free Tier ($0 参考)</button>
+            </div>
+          </div>
+        </div>
+        <div class="quota-grid cdx-info-grid" id="ais-status-grid">
+          <div class="quota-card skeleton">正在检查 AGY CLI <code>gemini_api_key</code> 会话与配置…</div>
+        </div>
+      </section>
+
+      <!-- AI Studio Diagnostic Alerts -->
+      <section class="diag-section" id="diag-aistudio-section" hidden></section>
+
+      <!-- AI Studio Summary KPI Cards (aligned with Subscription & Vertex AI) -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">窗口等效消耗 <span class="info-hint" title="按模型档位与计费比折算：未缓存输入×1 + 缓存读取×0.1 + 输出/思考×5">ⓘ</span></div>
+          <div class="kpi-value" id="ais-kpi-weighted">—</div>
+          <div class="kpi-sub" id="ais-kpi-pool-split">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">未命中缓存输入 (Uncached In)</div>
+          <div class="kpi-value warn-text" id="ais-kpi-in">—</div>
+          <div class="kpi-sub" id="ais-kpi-in-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 (Cache Read)</div>
+          <div class="kpi-value" id="ais-kpi-cache">—</div>
+          <div class="kpi-sub" id="ais-kpi-cache-hit">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">输出与思考 (Output + Thinking)</div>
+          <div class="kpi-value accent-text" id="ais-kpi-out">—</div>
+          <div class="kpi-sub" id="ais-kpi-calls">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">并行活跃终端驻留上下文</div>
+          <div class="kpi-value" id="ais-kpi-active-ctx">—</div>
+          <div class="kpi-sub" id="ais-kpi-active-cnt">—</div>
+        </div>
+      </section>
+
+      <!-- AI Studio Charts Row -->
+      <section class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>AI Studio 分时 Token 消耗趋势（按主终端堆叠）</h2>
+              <p class="panel-sub" id="ais-timeline-sub">仅统计通过 AGY CLI AI Studio API Key 发起的模型调用</p>
+            </div>
+            <div class="legend-row" id="ais-timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="ais-timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Gemini Developer API 模型分布与参考费用</h2>
+              <p class="panel-sub" id="ais-model-sub">Paid Tier 标准单价：Pro $2/$0.2/$12 (&gt;200K $4/$0.4/$18) · Flash $0.5/$0.05/$3 · Flash-Lite $0.25/$0.025/$1.5 (/1M)</p>
+            </div>
+          </div>
+          <div class="model-list" id="ais-model-list"></div>
+        </div>
+      </section>
+
+      <!-- AI Studio Threads Table -->
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>各 AI Studio Thread 消耗排行 <span class="muted-note">（含子会话汇总，点击行展开模型/子代理明细与恢复命令）</span></h2>
+            <div class="filter-pills" id="ais-filter-pills">
+              <button data-ais-filter="all" class="pill active">全部会话</button>
+              <button data-ais-filter="active" class="pill">仅活跃终端</button>
+              <button data-ais-filter="subagents" class="pill">含子代理/Swarm</button>
+              <button data-ais-filter="bloated" class="pill">高上下文 (&ge;150K)</button>
+              <button data-ais-filter="gpu" class="pill">绑定 GPU</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="ais-search-input" class="search-input" placeholder="搜索终端名 / 目录 / 模型 / ID…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table" id="ais-threads-table">
+            <thead>
+              <tr>
+                <th data-ais-sort="title" class="sortable">终端 Thread</th>
+                <th data-ais-sort="workspace" class="sortable">工作区目录</th>
+                <th data-ais-sort="share" class="sortable active-sort desc">消耗占比 ↓</th>
+                <th data-ais-sort="weighted" class="sortable num">等效消耗</th>
+                <th data-ais-sort="in_tokens" class="sortable num">未缓存输入</th>
+                <th data-ais-sort="cache_tokens" class="sortable num">缓存读取 (命中率)</th>
+                <th data-ais-sort="out_tokens" class="sortable num">输出/思考</th>
+                <th data-ais-sort="cost" class="sortable num" id="ais-cost-col-hdr">参考费用 (Paid)</th>
+                <th data-ais-sort="context" class="sortable num">当前单步上下文</th>
+                <th data-ais-sort="calls" class="sortable num">LLM 步数</th>
+                <th data-ais-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="ais-threads-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 5: UNIFIED PROJECT / WORKSPACE ROLLUP VIEW
+         ========================================================= -->
+    <main id="page-projects" class="page-view" hidden>
+      <section class="quota-section">
+        <div class="section-label-row">
+          <span class="section-label">📁 项目级跨通道总账（按工作区聚合 订阅 + Vertex AI + AI Studio + Codex + DeepSeek + Colab GPU CCU）</span>
+          <span class="quota-meta" id="proj-meta">正在聚合各工作区资源消耗…</span>
+        </div>
+
+        <div class="kpi-grid colab-kpi-grid" style="grid-template-columns: repeat(4, minmax(180px, 1fr));">
+          <div class="kpi-card">
+            <div class="kpi-label">活跃项目 / 跨通道并行项目</div>
+            <div class="kpi-value" id="proj-kpi-count">—</div>
+            <div class="kpi-sub" id="proj-kpi-cross">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">全通道等效消耗 (5 通道合计)</div>
+            <div class="kpi-value" id="proj-kpi-tokens">—</div>
+            <div class="kpi-sub" id="proj-kpi-tokens-sub">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">按量 API 参考费用 (Vertex + AIS + DeepSeek)</div>
+            <div class="kpi-value warn-text" id="proj-kpi-usd">—</div>
+            <div class="kpi-sub" id="proj-kpi-usd-all">—</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">项目关联 Colab GPU CCU</div>
+            <div class="kpi-value" style="color:#c084fc" id="proj-kpi-ccu">—</div>
+            <div class="kpi-sub" id="proj-kpi-ccu-sub">—</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>各工作区项目总消耗排行 <span class="muted-note">（点击行展开关联的 订阅 / Vertex AI / AI Studio / Codex / DeepSeek / GPU 终端并一键跳转）</span></h2>
+            <div class="filter-pills" id="proj-filter-pills">
+              <button data-proj-filter="all" class="pill active">全部项目</button>
+              <button data-proj-filter="cross" class="pill">跨通道 (&ge;2 通道)</button>
+              <button data-proj-filter="active" class="pill">当前活跃</button>
+              <button data-proj-filter="gpu" class="pill">关联 Colab GPU</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="proj-search-input" class="search-input" placeholder="搜索项目目录 / 终端名 / GCP Project…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table" id="proj-table">
+            <thead>
+              <tr>
+                <th data-proj-sort="workspace" class="sortable">项目工作区</th>
+                <th>通道与在线状态</th>
+                <th data-proj-sort="share" class="sortable active-sort desc">全通道占比 ↓</th>
+                <th data-proj-sort="combined" class="sortable num">全通道等效 Token</th>
+                <th data-proj-sort="sub_weighted" class="sortable num">订阅等值 / 步数</th>
+                <th data-proj-sort="vtx_weighted" class="sortable num">Vertex 实付 / 等效</th>
+                <th data-proj-sort="ais_weighted" class="sortable num">AI Studio 费用 / 等效</th>
+                <th data-proj-sort="cdx_weighted" class="sortable num">Codex 等值 / 步数</th>
+                <th data-proj-sort="dsh_weighted" class="sortable num">DeepSeek 费用 / 步数</th>
+                <th data-proj-sort="colab_ccu" class="sortable num">Colab CCU (窗口 / 累计)</th>
+                <th data-proj-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="proj-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 5: OPENAI CODEX TOKEN & PRICING VIEW
+         ========================================================= -->
+    <main id="page-codex" class="page-view" hidden>
+      <section class="quota-section">
+        <div class="section-label-row">
+          <span class="section-label">🤖 Codex 本地会话 Token 与费用估算 (<code>~/.codex/sessions &amp; state_5.sqlite</code>)</span>
+          <span class="quota-meta" id="cdx-meta">正在读取本地 Codex 会话与子代理树…</span>
+        </div>
+        <div class="quota-grid cdx-info-grid" id="cdx-info-grid">
+          <div class="quota-card skeleton">正在读取 Codex 通道配置与滚存数据…</div>
+        </div>
+      </section>
+
+      <section class="diag-section" id="diag-codex-section" hidden></section>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">窗口等效消耗 <span class="info-hint" title="以 Carbon $4/$20 为 1.0x 基准，按 GPT-6.2/6.1/5.6/Kimi 官方定价权重折算">ⓘ</span></div>
+          <div class="kpi-value" id="cdx-kpi-weighted">—</div>
+          <div class="kpi-sub" id="cdx-kpi-cost-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">未命中缓存输入 (Uncached In)</div>
+          <div class="kpi-value warn-text" id="cdx-kpi-in">—</div>
+          <div class="kpi-sub" id="cdx-kpi-in-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 (Cached Input)</div>
+          <div class="kpi-value" id="cdx-kpi-cache">—</div>
+          <div class="kpi-sub" id="cdx-kpi-cache-hit">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">输出与推理 (Output · Reasoning)</div>
+          <div class="kpi-value accent-text" id="cdx-kpi-out">—</div>
+          <div class="kpi-sub" id="cdx-kpi-calls">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">并行活跃与峰值上下文</div>
+          <div class="kpi-value" id="cdx-kpi-active-ctx">—</div>
+          <div class="kpi-sub" id="cdx-kpi-active-cnt">—</div>
+        </div>
+      </section>
+
+      <section class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Codex 分时 Token 消耗趋势（按主会话堆叠）</h2>
+              <p class="panel-sub">精确按 <code>total_token_usage</code> 增量去重统计，已扣减重复事件与缓存重叠字段</p>
+            </div>
+            <div class="legend-row" id="cdx-timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="cdx-timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Codex 模型分布与 API 参考费用</h2>
+              <p class="panel-sub">GPT-6.2-Astra $8/$40 · 6.2-Sol $2/$10 · 6.1-Sol $2/$10 · 5.6-Sol $4/$20 · &gt;272K 长上下文自动加价</p>
+            </div>
+          </div>
+          <div class="model-list" id="cdx-model-list"></div>
+        </div>
+      </section>
+
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>Codex 会话消耗排行 <span class="muted-note">（含派生子代理 Thread Spawn 汇总，点击行展开模型与恢复命令）</span></h2>
+            <div class="filter-pills" id="cdx-filter-pills">
+              <button data-cdx-filter="all" class="pill active">全部会话</button>
+              <button data-cdx-filter="active" class="pill">活跃会话</button>
+              <button data-cdx-filter="subagents" class="pill">含子代理</button>
+              <button data-cdx-filter="bloated" class="pill">高上下文 (&ge;180K)</button>
+              <button data-cdx-filter="archived" class="pill">已归档</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="cdx-search-input" class="search-input" placeholder="搜索会话标题 / 目录 / 模型 / UUID…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table" id="cdx-threads-table">
+            <thead>
+              <tr>
+                <th data-cdx-sort="title" class="sortable">Codex 会话</th>
+                <th data-cdx-sort="workspace" class="sortable">工作区目录</th>
+                <th data-cdx-sort="share" class="sortable active-sort desc">消耗占比 ↓</th>
+                <th data-cdx-sort="weighted" class="sortable num">等效消耗</th>
+                <th data-cdx-sort="in_tokens" class="sortable num">未缓存输入</th>
+                <th data-cdx-sort="cache_tokens" class="sortable num">缓存读取 (命中率)</th>
+                <th data-cdx-sort="out_tokens" class="sortable num">输出 (含推理)</th>
+                <th data-cdx-sort="cost" class="sortable num">API 估算 (USD)</th>
+                <th data-cdx-sort="context" class="sortable num">单步上下文</th>
+                <th data-cdx-sort="calls" class="sortable num">步数</th>
+                <th data-cdx-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="cdx-threads-tbody"></tbody>
+          </table>
+        </div>
+        <div class="db-archived-note" id="cdx-db-archived" hidden></div>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 6: DEEPSEEK HARNESS TOKEN & CNY/USD PRICING VIEW
+         ========================================================= -->
+    <main id="page-deepseek" class="page-view" hidden>
+      <section class="quota-section">
+        <div class="section-label-row">
+          <span class="section-label">🐋 DeepSeek Harness Token 与峰谷电价账单 (<code>~/.dsh/sessions/*.zstd</code>)</span>
+          <span class="quota-meta" id="dsh-meta">正在解析 DeepSeek 压缩会话与实时时段定价…</span>
+        </div>
+        <div class="quota-grid cdx-info-grid" id="dsh-info-grid">
+          <div class="quota-card skeleton">正在加载 DeepSeek 会话与峰谷计价状态…</div>
+        </div>
+      </section>
+
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">窗口参考费用 (CNY / USD)</div>
+          <div class="kpi-value" style="color:#38bdf8" id="dsh-kpi-cost">—</div>
+          <div class="kpi-sub" id="dsh-kpi-cost-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">未命中缓存输入 (Cache Miss)</div>
+          <div class="kpi-value warn-text" id="dsh-kpi-in">—</div>
+          <div class="kpi-sub" id="dsh-kpi-in-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">缓存读取 (Cache Hit)</div>
+          <div class="kpi-value" id="dsh-kpi-cache">—</div>
+          <div class="kpi-sub" id="dsh-kpi-cache-hit">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">输出 (Output)</div>
+          <div class="kpi-value accent-text" id="dsh-kpi-out">—</div>
+          <div class="kpi-sub" id="dsh-kpi-calls">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">活跃会话与峰值上下文</div>
+          <div class="kpi-value" id="dsh-kpi-active-ctx">—</div>
+          <div class="kpi-sub" id="dsh-kpi-active-cnt">—</div>
+        </div>
+      </section>
+
+      <section class="charts-grid">
+        <div class="panel chart-panel">
+          <div class="panel-header">
+            <div>
+              <h2>DeepSeek 分时 Token 消耗趋势（按主会话堆叠）</h2>
+              <p class="panel-sub">精确按单步调用时间戳自动判定北京时间峰值时段 vs 错峰半价（50% OFF）</p>
+            </div>
+            <div class="legend-row" id="dsh-timeline-legend"></div>
+          </div>
+          <div class="svg-chart-wrap" id="dsh-timeline-chart"></div>
+        </div>
+
+        <div class="panel model-panel">
+          <div class="panel-header">
+            <div>
+              <h2>DeepSeek 模型与峰谷费用拆解</h2>
+              <p class="panel-sub">Flash ¥0.04/¥2/¥8 · V4-Pro ¥0.30/¥9/¥27 (/1M 峰值；工作日非峰值及周末全天半价)</p>
+            </div>
+          </div>
+          <div class="model-list" id="dsh-model-list"></div>
+        </div>
+      </section>
+
+      <section class="panel table-panel">
+        <div class="table-toolbar">
+          <div class="toolbar-left">
+            <h2>DeepSeek 会话消耗排行 <span class="muted-note">（含 Subagent 汇总，点击行展开模型峰谷明细与恢复命令）</span></h2>
+            <div class="filter-pills" id="dsh-filter-pills">
+              <button data-dsh-filter="all" class="pill active">全部会话</button>
+              <button data-dsh-filter="active" class="pill">活跃会话</button>
+              <button data-dsh-filter="subagents" class="pill">含子代理</button>
+              <button data-dsh-filter="archived" class="pill">已归档</button>
+            </div>
+          </div>
+          <div class="toolbar-right">
+            <input type="search" id="dsh-search-input" class="search-input" placeholder="搜索会话标题 / 目录 / 模型 / ID…" />
+          </div>
+        </div>
+
+        <div class="table-scroll">
+          <table class="threads-table" id="dsh-threads-table">
+            <thead>
+              <tr>
+                <th data-dsh-sort="title" class="sortable">DeepSeek 会话</th>
+                <th data-dsh-sort="workspace" class="sortable">工作区目录</th>
+                <th data-dsh-sort="share" class="sortable active-sort desc">消耗占比 ↓</th>
+                <th data-dsh-sort="weighted" class="sortable num">等效消耗</th>
+                <th data-dsh-sort="in_tokens" class="sortable num">未缓存 (Miss)</th>
+                <th data-dsh-sort="cache_tokens" class="sortable num">缓存读 (命中率)</th>
+                <th data-dsh-sort="out_tokens" class="sortable num">输出</th>
+                <th data-dsh-sort="cost" class="sortable num">费用 (CNY / USD)</th>
+                <th data-dsh-sort="context" class="sortable num">单步上下文</th>
+                <th data-dsh-sort="calls" class="sortable num">步数 (峰/谷)</th>
+                <th data-dsh-sort="last_active" class="sortable num">最近活跃</th>
+              </tr>
+            </thead>
+            <tbody id="dsh-threads-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+
+    <main id="page-mcp-bridge" class="page-view" hidden>
+      <header class="bridge-bar">
+        <div><h1>MCP 桥接</h1><p id="bridge-status" role="status">正在读取桥接快照…</p></div>
+        <div><button type="button" id="bridge-attention" hidden></button>
+          <button type="button" id="bridge-refresh">刷新</button></div>
+      </header>
+      <div id="bridge-content" hidden>
+        <section class="panel"><h2>端点实例</h2><div id="bridge-endpoints"></div></section>
+        <section class="panel">
+          <div class="panel-header"><h2>方向能力</h2><span id="bridge-coverage"></span></div>
+          <div id="bridge-matrix"></div>
+          <div class="bridge-narrow"><label>从 <select id="bridge-mobile-source"></select></label><div id="bridge-targets"></div></div>
+          <div id="bridge-route" aria-live="polite"></div>
+        </section>
+        <section class="panel" id="bridge-history">
+          <div class="panel-header"><h2>交接记录</h2><span id="bridge-counts"></span></div>
+          <div class="bridge-filters">
+            <label>源 <select id="bridge-source"></select></label>
+            <label>目标 <select id="bridge-target"></select></label>
+            <label>状态 <select id="bridge-filter-status"></select></label>
+            <label><input type="checkbox" id="bridge-only-attention"> 仅需处理</label>
+          </div>
+          <p id="bridge-list-note"></p>
+          <div id="bridge-records"></div>
+          <div id="bridge-pagination" hidden>
+            <button type="button" id="bridge-prev">上一页</button>
+            <span id="bridge-page-number"></span>
+            <button type="button" id="bridge-next">下一页</button>
+          </div>
+        </section>
+        <section class="panel" id="bridge-detail" hidden>
+          <div class="panel-header"><h2>交接详情</h2><button type="button" id="bridge-close">收起</button></div>
+          <p role="status" id="bridge-detail-status"></p><div id="bridge-timeline"></div>
+        </section>
+      </div>
+    </main>
+
+    <main id="page-fingerprint" class="page-view" hidden>
+      <header class="fp-header-bar">
+        <div>
+          <h2>🔍 模型指纹与防降智验真</h2>
+          <p id="fp-status" class="fp-sub" role="status">正在读取本地会话指纹与预设端点…</p>
+        </div>
+        <div>
+          <button type="button" id="fp-refresh" class="btn-secondary">↻ 刷新被动审计</button>
+        </div>
+      </header>
+
+      <section class="panel" id="fp-passive-panel">
+        <div class="panel-header">
+          <h3>第一层：被动会话遥测审计（零额外 Token · 纯本地日志分析）</h3>
+          <span id="fp-passive-summary" class="muted-note">—</span>
+        </div>
+        <div id="fp-channel-cards" class="fp-channel-grid"></div>
+        <div id="fp-findings-list" class="fp-findings"></div>
+      </section>
+
+      <section class="panel" id="fp-chat-panel">
+        <div class="panel-header">
+          <h3>第二层：🚀 免 Key 官方客户端验真（后台主动直调 CLI / 在线对话投递 · 不提取 OAuth 令牌）</h3>
+          <span class="muted-note">优先在后台临时沙盒直接拉起本机官方 CLI（agy / codex / dsh）单次无痕验真，不提取凭证、不污染现有终端，并自动拦截工具代算作弊。</span>
+        </div>
+        <div class="fp-form-grid">
+          <div class="fp-field">
+            <label for="fp-chat-target">选择执行方式（推荐：后台主动直调官方 CLI）</label>
+            <select id="fp-chat-target">
+              <option value="">📋 生成验真口令 · 手动粘贴到任意 AGY / Codex / DeepSeek 对话框</option>
+            </select>
+          </div>
+          <div class="fp-field">
+            <label for="fp-chat-expected-model">指定 / 期望模型 ID（可选，留空使用该 CLI 默认模型并核验落盘思考链）</label>
+            <input type="text" id="fp-chat-expected-model" placeholder="留空使用默认模型，或填如 claude-opus-4-6-thinking / gpt-5.4" autocomplete="off" />
+          </div>
+        </div>
+        <div class="fp-form-actions">
+          <span class="fp-sub">通过本机已安装的官方 CLI（`agy --print` / `codex exec --ephemeral` / `dsh headless`）执行行为一致性校验，不提取内部令牌、不伪造第三方客户端</span>
+          <button type="button" id="fp-chat-start" class="btn-secondary">🚀 一键后台调用官方 CLI 自动验真</button>
+        </div>
+        <div id="fp-chat-active-box" class="fp-chat-active-box" hidden>
+          <div class="fp-chat-box-head" id="fp-chat-box-head">
+            <strong id="fp-chat-nonce-label">当前验真口令</strong>
+            <div class="fp-chat-box-btns">
+              <button type="button" id="fp-chat-copy" class="btn-mini">📋 复制口令</button>
+              <button type="button" id="fp-chat-verify-now" class="btn-secondary">🔍 立即扫描本地落盘结果</button>
+            </div>
+          </div>
+          <textarea id="fp-chat-prompt-text" class="fp-chat-textarea" rows="5" readonly></textarea>
+          <p id="fp-chat-msg" class="fp-sub" role="status"></p>
+        </div>
+      </section>
+
+      <section class="panel" id="fp-report-panel" hidden>
+        <div class="panel-header">
+          <h3>四维验真取证报告</h3>
+          <button type="button" id="fp-report-close" class="btn-mini">收起</button>
+        </div>
+        <div id="fp-report-body"></div>
+      </section>
+
+      <section class="panel" id="fp-history-panel">
+        <div class="panel-header">
+          <h3>本地主动验真历史记录（已脱敏存档 `.data/model_fingerprints.db`）</h3>
+          <span class="muted-note">点击任意记录展开四维报告</span>
+        </div>
+        <div id="fp-history-list"></div>
+        <details class="fp-baselines-details">
+          <summary>查看内置开放分词器物理基准区间 (`fingerprints/baselines.json`)</summary>
+          <div id="fp-baselines-box" class="fp-kv" style="margin-top:.45rem"></div>
+        </details>
+
+        <details class="fp-baselines-details" id="fp-advanced-api-drawer">
+          <summary>高级选配：自建本地推理引擎 (Ollama / vLLM) 或独立第三方中转 API 裸测（⚠️ 切勿填入任何官方订阅/OAuth 凭证）</summary>
+          <div id="fp-probe-panel" style="margin-top:.75rem">
+            <p class="fp-sub warn-text" style="margin-bottom:.55rem">
+              ⚠️ 安全提示：官方订阅客户端（如 Antigravity / Claude / Codex OAuth 登录态）请一律使用上方「免 Key 原生对话内验真」。此处直连 HTTP 探针仅面向本地免密 Ollama/vLLM 或纯第三方 API Key 中转站，切勿提取官方客户端内部令牌以免触发风控封号。
+            </p>
+            <span id="fp-key-hint" class="muted-note">密钥仅用于单次内存态请求，绝不写入数据库或日志。</span>
+            <div class="fp-form-grid">
+              <div class="fp-field">
+                <label for="fp-preset-select">本地已发现 API 端点预设</label>
+                <select id="fp-preset-select">
+                  <option value="">手动输入自定义端点…</option>
+                </select>
+              </div>
+              <div class="fp-field">
+                <label for="fp-protocol">接口协议格式</label>
+                <select id="fp-protocol">
+                  <option value="openai">OpenAI 兼容 (/v1/chat/completions)</option>
+                  <option value="anthropic">Anthropic Messages (/v1/messages)</option>
+                  <option value="gemini">Google Gemini (/v1beta/models)</option>
+                </select>
+              </div>
+              <div class="fp-field">
+                <label for="fp-base-url">目标 Base URL</label>
+                <input type="url" id="fp-base-url" placeholder="http://127.0.0.1:11434/v1" autocomplete="off" />
+              </div>
+              <div class="fp-field">
+                <label for="fp-model">声明模型 ID (Claimed Model)</label>
+                <input type="text" id="fp-model" placeholder="例如 qwen3-coder / deepseek-chat" autocomplete="off" />
+              </div>
+              <div class="fp-field">
+                <label for="fp-api-key">第三方 API Key（本机 Ollama/vLLM 或预设环境变量就绪时留空）</label>
+                <input type="password" id="fp-api-key" placeholder="本机服务可留空；第三方 Key 测完立即清空" autocomplete="new-password" />
+              </div>
+            </div>
+            <div class="fp-form-actions">
+              <label class="fp-chk-lbl">
+                <input type="checkbox" id="fp-cache-check" checked />
+                <span>包含双发前缀缓存诚实度探针</span>
+              </label>
+              <label class="fp-chk-lbl">
+                <input type="checkbox" id="fp-allow-local-target" />
+                <span>允许探测本机自定义端口 / 内网推理服务 (Ollama / vLLM)</span>
+              </label>
+              <button type="button" id="fp-run-probe" class="btn-secondary">🚀 发起 API 端点直连探针</button>
+            </div>
+            <p id="fp-probe-msg" class="fp-sub" hidden></p>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <!-- =========================================================
+         PAGE 8: CONVERSATION ARCHIVE & SESSION REVIEW VIEW
+         ========================================================= -->
+    <main id="page-review" class="page-view" hidden>
+      <!-- Status & Mode A/B Control Banner -->
+      <section class="colab-banner rev-banner">
+        <div class="colab-banner-left">
+          <div class="colab-status-line">
+            <span class="vtx-pill rev-mode-pill" id="rev-mode-pill">模式 A · 零 Token 结构化提取</span>
+            <span class="tunnel-pill" id="rev-hook-pill">🔌 Stop Hook 检测中…</span>
+            <span class="entitle-note" id="rev-meta">正在加载对话历史归档…</span>
+          </div>
+        </div>
+        <div class="colab-banner-right">
+          <button id="btn-rev-os-notify" class="btn-secondary" title="开启后，检测到终端 Surfacing tool confirmation 待审批时触发 macOS 系统通知弹窗（默认关闭）">
+            🍎 系统弹窗: 关
+          </button>
+          <button id="btn-rev-mode-toggle" class="btn-secondary" title="在默认 模式 A（零 Token 结构化提取）与可选 模式 B（异步旁路轻量 LLM 总结）之间切换">
+            ⚙ 模式 B 异步 LLM: 关
+          </button>
+          <button id="btn-rev-hook-help" class="btn-secondary" title="查看 ~/.gemini/config/hooks.json Stop 钩子接入状态与一键安装命令">
+            🔌 Hook 接入指引
+          </button>
+          <button id="btn-rev-refresh" class="btn-secondary" title="立即同步本地 transcript.jsonl 与 Hook 记录">
+            ↻ 立即同步回顾
+          </button>
+        </div>
+      </section>
+
+      <!-- Collapsible Hook Integration Guide -->
+      <section class="panel rev-hook-panel" id="rev-hook-panel" hidden>
+        <div class="rev-hook-head">
+          <div>
+            <h3>Antigravity <code>Stop</code> 钩子实时元数据对齐（非阻塞 · 零上下文侵入）</h3>
+            <p class="panel-sub" id="rev-hook-desc">
+              除自动增量解析本地 <code>transcript.jsonl</code> 外，在 <code>~/.gemini/config/hooks.json</code> 注册 <code>Stop</code> 钩子后，每当终端完整停顿（<code>fullyIdle != false</code>）会精确上报当前 <code>cwd</code>、<code>terminationReason</code> 与末轮摘要至本看板 <code>POST /api/review/hook</code>（脚本始终立即输出 <code>{}</code> 并退出码 <code>0</code>）。
+            </p>
+          </div>
+          <div class="rev-hook-actions">
+            <button class="btn-mini copy-rev-cmd" id="btn-copy-hook-install" data-copy="">复制安装命令</button>
+            <button class="btn-mini copy-rev-cmd" id="btn-copy-hook-json" data-copy="">复制 hooks.json 片段</button>
+          </div>
+        </div>
+        <div class="rev-hook-details" id="rev-hook-details"></div>
+      </section>
+
+      <!-- Review Summary KPI Cards -->
+      <section class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">归档会话总数 <span class="info-hint" title="默认仅统计用户主会话（不含子代理），可点击下方「包含子代理」切换查看 Swarm/Subagent 记录">ⓘ</span></div>
+          <div class="kpi-value" id="rev-kpi-total">—</div>
+          <div class="kpi-sub" id="rev-kpi-total-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">进行中 (Running)</div>
+          <div class="kpi-value accent-text" id="rev-kpi-running">—</div>
+          <div class="kpi-sub" id="rev-kpi-running-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">已完成 (Completed)</div>
+          <div class="kpi-value ok-text" id="rev-kpi-completed">—</div>
+          <div class="kpi-sub" id="rev-kpi-completed-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">异常中断 (Error)</div>
+          <div class="kpi-value warn-text" id="rev-kpi-error">—</div>
+          <div class="kpi-sub" id="rev-kpi-error-sub">—</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">累计轮次与 Hook 对齐</div>
+          <div class="kpi-value" id="rev-kpi-turns">—</div>
+          <div class="kpi-sub" id="rev-kpi-turns-sub">—</div>
+        </div>
+      </section>
+
+      <!-- Review Filter Toolbar & Expandable Session Timeline List -->
+      <section class="panel rev-list-panel">
+        <div class="rev-toolbar">
+          <div class="rev-toolbar-row">
+            <div class="rev-filter-group">
+              <label for="rev-cwd-select" class="rev-filter-lbl">工作目录:</label>
+              <select id="rev-cwd-select" class="ctrl-select" title="按本地工作目录 (cwd) 筛选会话">
+                <option value="all">全部目录</option>
+              </select>
+            </div>
+
+            <div class="rev-filter-group">
+              <label for="rev-agent-select" class="rev-filter-lbl">范围 / Agent:</label>
+              <select id="rev-agent-select" class="ctrl-select" title="在默认主对话、全局（含所有子代理）、或指定 Agent 名称之间切换与搜索">
+                <option value="">默认 · 仅主对话</option>
+                <option value="__all__">🌐 全局 (主对话 + 所有子代理)</option>
+                <option value="__main__">🖥 仅主对话</option>
+                <option value="__subagent__">🤖 仅子代理 / Swarm</option>
+              </select>
+            </div>
+
+            <div class="filter-pills" id="rev-range-pills" title="按最近活跃时间过滤">
+              <button data-rev-range="1h" class="pill">1小时</button>
+              <button data-rev-range="5h" class="pill">5小时</button>
+              <button data-rev-range="24h" class="pill">24小时</button>
+              <button data-rev-range="7d" class="pill">7天</button>
+              <button data-rev-range="30d" class="pill">30天</button>
+              <button data-rev-range="all" class="pill active">全部历史</button>
+            </div>
+
+            <div class="filter-pills" id="rev-status-pills" title="按最终状态过滤">
+              <button data-rev-status="all" class="pill active">全部状态</button>
+              <button data-rev-status="Running" class="pill">Running</button>
+              <button data-rev-status="Completed" class="pill">Completed</button>
+              <button data-rev-status="Error" class="pill">Error</button>
+            </div>
+
+            <button id="btn-rev-subagents" class="pill" title="切换是否显示内部派生的 Subagent / Swarm 子会话">包含子代理</button>
+          </div>
+
+          <div class="rev-toolbar-search-row">
+            <input type="search" id="rev-search-input" class="search-input rev-search-input" placeholder="全局 / 按 Agent 搜索对话历史：Intent / 改动文件名 / Shell 命令 / Outcome / Agent 名 / 目录 / ID…" />
+            <div class="rev-toolbar-right-tools">
+              <button id="btn-rev-session-order" class="btn-mini rev-order-btn" title="切换对话列表时间顺序：最新优先 (倒序) 或 最早正序">↓ 会话: 最新优先</button>
+              <button id="btn-rev-turn-order" class="btn-mini rev-order-btn" title="切换展开对话的轮次顺序：正序 (Turn 1→N) 或 倒序 (最新 N→1)">⇅ 轮次: 正序 (1→N)</button>
+              <button id="btn-rev-collapse-all" class="btn-mini" hidden title="一键收起当前所有已展开的对话时间轴">⤴ 收起全部</button>
+              <span class="muted-note" id="rev-result-count">正在载入…</span>
+            </div>
+          </div>
+        </div>
+
+        <div id="rev-hidden-sub-hint" class="rev-hidden-sub-hint" hidden></div>
+
+        <div id="review-sessions-list" class="rev-sessions-list">
+          <div class="empty-hist-box">⏳ 正在扫描并归档历史对话轮次摘要…</div>
+        </div>
+      </section>
+
+      <!-- Floating Quick Navigator for Long Conversations -->
+      <aside id="rev-float-nav" class="rev-float-nav" hidden aria-label="对话快捷导航">
+        <div class="rev-float-head" id="rev-float-head">
+          <span class="rev-float-title" id="rev-float-title">当前对话</span>
+          <span class="rev-float-pos" id="rev-float-pos">—</span>
+        </div>
+        <div class="rev-float-row">
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-card-top" title="快速回到当前展开对话的开头">⬆ 开头</button>
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-prev" title="跳到上一轮">◀</button>
+          <select id="rev-float-turn-select" class="rev-float-select" title="快速跳转至指定 Turn"></select>
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-next" title="跳到下一轮">▶</button>
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-card-bottom" title="快速跳到当前展开对话的末尾">⬇ 末尾</button>
+        </div>
+        <div class="rev-float-row rev-float-row-actions">
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-order" title="切换轮次顺序（时间正序 / 最新置顶）">⇅ 正序</button>
+          <button type="button" class="rev-nav-btn rev-nav-collapse" id="btn-rev-nav-collapse" title="收起当前对话并滚动回到该对话标题位置">⤴ 收起回位</button>
+          <button type="button" class="rev-nav-btn" id="btn-rev-nav-page-top" title="回到对话回顾页面顶部">⤒ 顶部</button>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Floating Tool Confirmation Toast Stack -->
+  <div id="approval-toast-stack" class="approval-toast-stack" hidden aria-live="polite"></div>
+
+  <!-- Floating Tooltip -->
+  <div id="chart-tooltip" class="chart-tooltip" hidden></div>
+  <div id="rev-node-tooltip" class="rev-node-tooltip" hidden></div>
+
+  <!-- Tailscale Mobile Pairing Modal -->
+  <div id="mobile-pair-modal" class="pair-modal-backdrop" hidden>
+    <div class="pair-modal" role="dialog" aria-modal="true" aria-labelledby="pair-modal-title">
+      <div class="pair-modal-head">
+        <div>
+          <h3 id="pair-modal-title">📱 Tailscale 移动端网关配对 (Phase 1 Gateway)</h3>
+          <p class="pair-modal-sub">通过内网/Tailscale (100.64.0.0/10) + Bearer Token 安全直连本机所有 AGY 对话、实时日志流与权限审批</p>
+        </div>
+        <button type="button" id="btn-pair-close" class="btn-mini">✕</button>
+      </div>
+      <div class="pair-modal-body" id="pair-modal-body">
+        <div class="empty-hist-box">⏳ 正在生成二维码与 Tailscale 网络状态…</div>
+      </div>
+      <div class="pair-modal-foot">
+        <button type="button" id="btn-pair-refresh" class="btn-mini">↻ 刷新状态</button>
+        <button type="button" id="btn-pair-rotate" class="btn-secondary">🔑 轮换 Bearer Token</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/main.js"></script>
+</body>
+</html>

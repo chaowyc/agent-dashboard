@@ -1,0 +1,42 @@
+#page-mcp-bridge .bridge-bar, #page-mcp-bridge .bridge-filters,
+#page-mcp-bridge #bridge-pagination, #page-mcp-bridge #bridge-targets {
+  display: flex; flex-wrap: wrap; gap: .75rem; align-items: center;
+}
+#page-mcp-bridge .bridge-bar { justify-content: space-between; margin-bottom: 1rem; }
+#page-mcp-bridge h1 { font-size: 1.35rem; }
+#page-mcp-bridge .panel { margin-bottom: .9rem; min-width: 0; overflow-wrap: anywhere; }
+#page-mcp-bridge button, #page-mcp-bridge select {
+  font: inherit; color: var(--text); background: var(--bg-elev); border: 1px solid var(--border);
+  padding: .35rem .65rem; border-radius: 6px; max-width: 100%;
+}
+#page-mcp-bridge button, #page-mcp-bridge summary { cursor: pointer; }
+#page-mcp-bridge button:hover, #page-mcp-bridge button[aria-pressed="true"] {
+  border-color: var(--accent); background: var(--accent-soft);
+}
+#page-mcp-bridge button:disabled { opacity: .5; cursor: default; }
+#page-mcp-bridge #bridge-attention { color: var(--amber); }
+#page-mcp-bridge p, #page-mcp-bridge .panel-header span, #page-mcp-bridge small {
+  color: var(--text-muted); line-height: 1.6;
+}
+#page-mcp-bridge #bridge-endpoints { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: .75rem; margin-top: .75rem; }
+#page-mcp-bridge details { background: var(--bg-elev); padding: .55rem .75rem; border-radius: 6px; }
+#page-mcp-bridge ul, #page-mcp-bridge ol { padding-left: 1.3rem; }
+#page-mcp-bridge li { padding: .3rem 0; }
+#page-mcp-bridge table { width: 100%; border-collapse: collapse; table-layout: fixed; }
+#page-mcp-bridge th, #page-mcp-bridge td { padding: .35rem; text-align: left; }
+#page-mcp-bridge .supported, #page-mcp-bridge .completed { color: var(--green); }
+#page-mcp-bridge .failed, #page-mcp-bridge .conflict { color: var(--amber); }
+#page-mcp-bridge .unknown { color: var(--text-muted); }
+#page-mcp-bridge .bridge-narrow { display: none; }
+#page-mcp-bridge #bridge-route, #page-mcp-bridge #bridge-list-note { margin-top: .6rem; }
+#page-mcp-bridge .bridge-record {
+  width: 100%; margin: .3rem 0; text-align: left; display: grid; align-items: baseline;
+  grid-template-columns: minmax(10rem, 2fr) minmax(10rem, 2fr) minmax(7rem, 1fr); gap: .5rem;
+}
+#page-mcp-bridge .bridge-record small { display: block; }
+@media (max-width: 700px) {
+  #page-mcp-bridge #bridge-matrix { display: none; }
+  #page-mcp-bridge .bridge-narrow { display: grid; gap: .5rem; }
+  #page-mcp-bridge .bridge-record { grid-template-columns: 1fr; gap: .1rem; }
+  #page-mcp-bridge .bridge-filters label { max-width: 100%; }
+}

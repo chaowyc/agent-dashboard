@@ -1,0 +1,109 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-31",
+  "description": "Open baseline signatures for differential BPE/SentencePiece tokenizer fingerprinting, protocol footprints, cache alignment, and throughput kinematics.",
+  "probes": {
+    "digit_unit": "739182645048271936059182736450192837\n",
+    "polyglot_unit": "                霁雪霏微凝碧瓦，魑魅魍魉潜幽壑；饕餮盛宴斟琥珀，璀璨星穹映琉璃。∑∇⊗\n",
+    "repeat_low": 1,
+    "repeat_high": 5,
+    "hidden_prompt_warn_tokens": 45,
+    "synthetic_digit_floor": 10.8
+  },
+  "families": [
+    {
+      "id": "google_gemini",
+      "label": "Google Gemini (SentencePiece)",
+      "vendor": "Google",
+      "model_patterns": ["gemini", "carbon", "argon", "neon", "hydrogen", "helium"],
+      "reasoning_patterns": ["thinking", "pro", "carbon", "argon", "neon", "hydrogen", "xhigh", "high"],
+      "tokenizer": {
+        "name": "Gemini SentencePiece (256k, 1-digit/tok)",
+        "digit_per_unit": [34.0, 41.0],
+        "polyglot_per_unit": [28.0, 52.0]
+      },
+      "protocol": {
+        "id_prefixes": ["gemini", "chatcmpl-"],
+        "cache_min_tokens": 1024,
+        "cache_step_tokens": 1
+      },
+      "tps_ranges": {
+        "flagship": [18.0, 115.0],
+        "fast": [95.0, 380.0]
+      }
+    },
+    {
+      "id": "deepseek",
+      "label": "DeepSeek (CJK-Dense BPE)",
+      "vendor": "DeepSeek",
+      "model_patterns": ["deepseek"],
+      "reasoning_patterns": ["reasoner", "r1", "pro", "thinking"],
+      "tokenizer": {
+        "name": "DeepSeek V3/R1 BPE (128k, 3-digit + dense CJK)",
+        "digit_per_unit": [11.2, 15.2],
+        "polyglot_per_unit": [20.0, 34.2]
+      },
+      "protocol": {
+        "id_prefixes": ["chatcmpl-"],
+        "cache_min_tokens": 64,
+        "cache_step_tokens": 64
+      },
+      "tps_ranges": {
+        "flagship": [15.0, 95.0],
+        "fast": [45.0, 180.0]
+      }
+    },
+    {
+      "id": "openai_gpt",
+      "label": "OpenAI GPT / o-Series (o200k_base)",
+      "vendor": "OpenAI",
+      "model_patterns": ["gpt-", "o1", "o3", "o4", "codex", "astra", "sol", "terra", "luna"],
+      "reasoning_patterns": ["o1", "o3", "o4", "astra", "gpt-6", "gpt-5", "codex", "thinking", "xhigh"],
+      "tokenizer": {
+        "name": "OpenAI o200k_base (200k, 3-digit + merged whitespace)",
+        "digit_per_unit": [11.2, 15.5],
+        "polyglot_per_unit": [34.3, 48.8]
+      },
+      "protocol": {
+        "id_prefixes": ["chatcmpl-", "resp_"],
+        "cache_min_tokens": 1024,
+        "cache_step_tokens": 128
+      },
+      "tps_ranges": {
+        "flagship": [15.0, 110.0],
+        "fast": [85.0, 300.0]
+      }
+    },
+    {
+      "id": "anthropic_claude",
+      "label": "Anthropic Claude (Claude BPE)",
+      "vendor": "Anthropic",
+      "model_patterns": ["claude", "opus", "sonnet", "haiku"],
+      "reasoning_patterns": ["thinking", "opus", "sonnet-4", "sonnet-5"],
+      "tokenizer": {
+        "name": "Anthropic Claude BPE (byte-split classical CJK)",
+        "digit_per_unit": [11.2, 16.8],
+        "polyglot_per_unit": [48.9, 86.0]
+      },
+      "protocol": {
+        "id_prefixes": ["msg_", "chatcmpl-"],
+        "cache_min_tokens": 1024,
+        "cache_step_tokens": 1
+      },
+      "tps_ranges": {
+        "flagship": [14.0, 85.0],
+        "fast": [75.0, 260.0]
+      }
+    }
+  ],
+  "gateways": [
+    {"id": "oneapi_newapi", "label": "OneAPI / NewAPI Relay", "header_hints": ["x-oneapi-request-id", "x-newapi-", "new-api"]},
+    {"id": "litellm", "label": "LiteLLM Proxy", "header_hints": ["x-litellm-"]},
+    {"id": "openrouter", "label": "OpenRouter", "header_hints": ["x-openrouter-", "openrouter"]},
+    {"id": "vllm_sglang", "label": "vLLM / SGLang Engine", "header_hints": ["vllm", "sglang"]},
+    {"id": "ollama", "label": "Ollama Local", "header_hints": ["ollama"]},
+    {"id": "anthropic_native", "label": "Anthropic Official API", "header_hints": ["anthropic-organization-id", "request-id"]},
+    {"id": "openai_native", "label": "OpenAI Official API", "header_hints": ["openai-processing-ms", "openai-organization"]},
+    {"id": "google_native", "label": "Google Generative Language API", "header_hints": ["x-goog-", "alt-svc"]}
+  ]
+}

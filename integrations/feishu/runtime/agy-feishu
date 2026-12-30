@@ -1,0 +1,371 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BRIDGE_DIR="${AGY_FEISHU_DIR:-${SCRIPT_DIR}}"
+VENV_PY="${BRIDGE_DIR}/.venv/bin/python"
+if [[ ! -x "${VENV_PY}" ]]; then
+  VENV_PY="$(command -v python3)"
+fi
+DAEMON_SCRIPT="${BRIDGE_DIR}/bridge_daemon.py"
+CONFIG_FILE="${BRIDGE_DIR}/config.json"
+RUN_DIR="${BRIDGE_DIR}/run"
+LOGS_DIR="${BRIDGE_DIR}/logs"
+OUT_LOG="${LOGS_DIR}/launchd.out.log"
+ERR_LOG="${LOGS_DIR}/launchd.err.log"
+BRIDGE_LOG="${LOGS_DIR}/bridge.log"
+DAEMON_PID_FILE="${RUN_DIR}/bridge.pid"
+CAFFEINE_PID_FILE="${RUN_DIR}/caffeinate.pid"
+
+OS_NAME="$(uname -s)"
+LABEL="com.local.agy-feishu-bridge"
+PLIST_DIR="${HOME}/Library/LaunchAgents"
+PLIST_PATH="${PLIST_DIR}/${LABEL}.plist"
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+SYSTEMD_UNIT="agy-feishu-bridge.service"
+SYSTEMD_UNIT_PATH="${SYSTEMD_USER_DIR}/${SYSTEMD_UNIT}"
+UID_NUM="$(id -u)"
+
+NO_PROXY_VAL="open.feishu.cn,feishu.cn,.feishu.cn,.feishucdn.com,open.larksuite.com,larksuite.com,.larksuite.com,127.0.0.1,localhost"
+DASHBOARD_PORT_VAL="${AGY_DASHBOARD_PORT:-8795}"
+DASHBOARD_URL_VAL="${AGY_DASHBOARD_URL:-http://127.0.0.1:${DASHBOARD_PORT_VAL}}"
+
+ensure_dirs() {
+  mkdir -p "${BRIDGE_DIR}/sessions" "${BRIDGE_DIR}/queue" "${RUN_DIR}" "${LOGS_DIR}"
+  chmod 700 "${BRIDGE_DIR}" "${BRIDGE_DIR}/sessions" "${BRIDGE_DIR}/queue" "${RUN_DIR}" "${LOGS_DIR}" 2>/dev/null || true
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    mkdir -p "${PLIST_DIR}"
+  fi
+}
+
+has_systemd_user() {
+  [[ "${OS_NAME}" == "Linux" ]] && command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1
+}
+
+render_plist() {
+  cat <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>${LABEL}</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>${VENV_PY}</string>
+    <string>-u</string>
+    <string>${DAEMON_SCRIPT}</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>${BRIDGE_DIR}</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>${HOME}</string>
+    <key>PATH</key>
+    <string>${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>AGY_DASHBOARD_PORT</key>
+    <string>${DASHBOARD_PORT_VAL}</string>
+    <key>AGY_DASHBOARD_URL</key>
+    <string>${DASHBOARD_URL_VAL}</string>
+    <key>NO_PROXY</key>
+    <string>${NO_PROXY_VAL}</string>
+    <key>no_proxy</key>
+    <string>${NO_PROXY_VAL}</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>${OUT_LOG}</string>
+  <key>StandardErrorPath</key>
+  <string>${ERR_LOG}</string>
+</dict>
+</plist>
+EOF
+}
+
+render_systemd_unit() {
+  cat <<EOF
+[Unit]
+Description=AGY Feishu / Lark Mobile Cockpit Bridge
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=${BRIDGE_DIR}
+Environment="PYTHONUNBUFFERED=1"
+Environment="AGY_DASHBOARD_PORT=${DASHBOARD_PORT_VAL}"
+Environment="AGY_DASHBOARD_URL=${DASHBOARD_URL_VAL}"
+Environment="NO_PROXY=${NO_PROXY_VAL}"
+Environment="no_proxy=${NO_PROXY_VAL}"
+ExecStart=${VENV_PY} -u ${DAEMON_SCRIPT}
+Restart=always
+RestartSec=5
+StandardOutput=append:${OUT_LOG}
+StandardError=append:${ERR_LOG}
+
+[Install]
+WantedBy=default.target
+EOF
+}
+
+bootout_service() {
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || \
+      launchctl bootout "gui/${UID_NUM}" "${PLIST_PATH}" 2>/dev/null || \
+      launchctl unload -w "${PLIST_PATH}" 2>/dev/null || true
+  elif has_systemd_user; then
+    systemctl --user stop "${SYSTEMD_UNIT}" 2>/dev/null || true
+  fi
+}
+
+bootstrap_service() {
+  if [[ "${OS_NAME}" == "Darwin" ]]; then
+    if ! launchctl bootstrap "gui/${UID_NUM}" "${PLIST_PATH}" 2>/dev/null; then
+      launchctl load -w "${PLIST_PATH}"
+    fi
+  elif has_systemd_user; then
+    mkdir -p "${SYSTEMD_USER_DIR}"
+    render_systemd_unit > "${SYSTEMD_UNIT_PATH}"
+    chmod 600 "${SYSTEMD_UNIT_PATH}" 2>/dev/null || true
+    systemctl --user daemon-reload
+    systemctl --user enable --now "${SYSTEMD_UNIT}"
+  else
+    NO_PROXY="${NO_PROXY_VAL}" no_proxy="${NO_PROXY_VAL}" PYTHONUNBUFFERED=1 \
+      AGY_DASHBOARD_PORT="${DASHBOARD_PORT_VAL}" AGY_DASHBOARD_URL="${DASHBOARD_URL_VAL}" \
+      nohup "${VENV_PY}" -u "${DAEMON_SCRIPT}" </dev/null >>"${OUT_LOG}" 2>>"${ERR_LOG}" &
+    local bg_pid=$!
+    echo "${bg_pid}" > "${DAEMON_PID_FILE}"
+  fi
+}
+
+kill_stray_daemons() {
+  if [[ -f "${DAEMON_PID_FILE}" ]]; then
+    local fpid
+    fpid="$(cat "${DAEMON_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${fpid}" ]] && kill -0 "${fpid}" 2>/dev/null; then
+      kill "${fpid}" 2>/dev/null || true
+    fi
+    rm -f "${DAEMON_PID_FILE}"
+  fi
+  local pids
+  pids="$(pgrep -f "${DAEMON_SCRIPT}" 2>/dev/null || true)"
+  if [[ -n "${pids}" ]]; then
+    for p in ${pids}; do
+      kill "${p}" 2>/dev/null || true
+    done
+    sleep 0.3
+  fi
+}
+
+stayawake_status() {
+  if [[ -f "${CAFFEINE_PID_FILE}" ]]; then
+    local cpid
+    cpid="$(cat "${CAFFEINE_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${cpid}" ]] && kill -0 "${cpid}" 2>/dev/null; then
+      echo "StayAwake: ON (PID ${cpid})"
+      return 0
+    fi
+  fi
+  echo "StayAwake: OFF"
+  return 0
+}
+
+stayawake_on() {
+  ensure_dirs
+  if [[ -f "${CAFFEINE_PID_FILE}" ]]; then
+    local cpid
+    cpid="$(cat "${CAFFEINE_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${cpid}" ]] && kill -0 "${cpid}" 2>/dev/null; then
+      echo "StayAwake 已开启 (PID ${cpid})"
+      return 0
+    fi
+  fi
+  if [[ "${OS_NAME}" == "Darwin" ]] && [[ -x "/usr/bin/caffeinate" ]]; then
+    nohup /usr/bin/caffeinate -dimsu </dev/null >/dev/null 2>&1 &
+    local new_pid=$!
+    echo "${new_pid}" > "${CAFFEINE_PID_FILE}"
+    echo "StayAwake 已开启: caffeinate -dimsu (PID ${new_pid})，锁屏后系统将保持不休眠。"
+  elif command -v systemd-inhibit >/dev/null 2>&1; then
+    nohup systemd-inhibit --what=idle:sleep --why="agy-feishu-bridge StayAwake" sleep infinity </dev/null >/dev/null 2>&1 &
+    local new_pid=$!
+    echo "${new_pid}" > "${CAFFEINE_PID_FILE}"
+    echo "StayAwake 已开启: systemd-inhibit (PID ${new_pid})"
+  else
+    echo "提示: 当前系统未提供 caffeinate / systemd-inhibit，跳过休眠锁。" >&2
+  fi
+}
+
+stayawake_off() {
+  if [[ -f "${CAFFEINE_PID_FILE}" ]]; then
+    local cpid
+    cpid="$(cat "${CAFFEINE_PID_FILE}" 2>/dev/null || true)"
+    if [[ -n "${cpid}" ]] && kill -0 "${cpid}" 2>/dev/null; then
+      kill "${cpid}" 2>/dev/null || true
+      echo "已停止防休眠进程 (PID ${cpid})"
+    fi
+    rm -f "${CAFFEINE_PID_FILE}"
+  fi
+  echo "StayAwake 已关闭。"
+}
+
+validate_prereqs() {
+  if [[ ! -x "${VENV_PY}" ]]; then
+    echo "Error: Python runtime not found at ${VENV_PY}" >&2
+    exit 1
+  fi
+  if [[ ! -f "${CONFIG_FILE}" ]]; then
+    echo "Error: 尚未配置 App ID / App Secret (${CONFIG_FILE})" >&2
+    exit 1
+  fi
+}
+
+cmd="${1:-status}"
+case "${cmd}" in
+  run)
+    ensure_dirs
+    validate_prereqs
+    export PYTHONUNBUFFERED=1
+    export AGY_DASHBOARD_PORT="${DASHBOARD_PORT_VAL}"
+    export AGY_DASHBOARD_URL="${DASHBOARD_URL_VAL}"
+    export NO_PROXY="${NO_PROXY_VAL}"
+    export no_proxy="${NO_PROXY_VAL}"
+    cd "${BRIDGE_DIR}"
+    exec "${VENV_PY}" -u "${DAEMON_SCRIPT}"
+    ;;
+  start)
+    ensure_dirs
+    validate_prereqs
+    bootout_service
+    kill_stray_daemons
+    if [[ "${OS_NAME}" == "Darwin" ]]; then
+      render_plist > "${PLIST_PATH}"
+      bootstrap_service
+      launchctl enable "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+      echo "Started ${LABEL} (${PLIST_PATH})"
+    elif has_systemd_user; then
+      bootstrap_service
+      echo "Started systemd user service ${SYSTEMD_UNIT} (${SYSTEMD_UNIT_PATH})"
+    else
+      bootstrap_service
+      echo "Started background daemon (PID $(cat "${DAEMON_PID_FILE}" 2>/dev/null || echo '?'), log: ${BRIDGE_LOG})"
+    fi
+    ;;
+  stop)
+    bootout_service
+    kill_stray_daemons
+    echo "Stopped agy-feishu-bridge"
+    ;;
+  restart)
+    ensure_dirs
+    validate_prereqs
+    if [[ "${OS_NAME}" == "Darwin" ]]; then
+      render_plist > "${PLIST_PATH}"
+      if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+        launchctl bootout "gui/${UID_NUM}/${LABEL}" 2>/dev/null || true
+        sleep 0.3
+      fi
+      kill_stray_daemons
+      bootstrap_service
+      echo "Restarted ${LABEL}"
+    elif has_systemd_user; then
+      bootstrap_service
+      systemctl --user restart "${SYSTEMD_UNIT}"
+      echo "Restarted systemd user service ${SYSTEMD_UNIT}"
+    else
+      kill_stray_daemons
+      bootstrap_service
+      echo "Restarted background daemon (PID $(cat "${DAEMON_PID_FILE}" 2>/dev/null || echo '?'))"
+    fi
+    ;;
+  status)
+    if [[ "${OS_NAME}" == "Darwin" ]]; then
+      echo "Label: ${LABEL}"
+      echo "Plist: ${PLIST_PATH} ($([[ -f "${PLIST_PATH}" ]] && echo exists || echo missing))"
+      if launchctl print "gui/${UID_NUM}/${LABEL}" >/dev/null 2>&1; then
+        launchctl print "gui/${UID_NUM}/${LABEL}" | grep -E "state =|pid =|last exit code =" | sed 's/^/  /' || true
+      else
+        echo "  launchd job: not loaded"
+      fi
+    elif has_systemd_user; then
+      echo "Systemd User Unit: ${SYSTEMD_UNIT_PATH} ($([[ -f "${SYSTEMD_UNIT_PATH}" ]] && echo exists || echo missing))"
+      systemctl --user status "${SYSTEMD_UNIT}" --no-pager -n 3 2>/dev/null || echo "  systemd unit: inactive"
+    else
+      local_pids="$(pgrep -f "${DAEMON_SCRIPT}" 2>/dev/null || true)"
+      echo "Daemon PIDs: ${local_pids:-stopped}"
+    fi
+    "${VENV_PY}" - "${BRIDGE_DIR}" "${CONFIG_FILE}" <<'PY' 2>/dev/null || true
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from bridge_lib.env_config import BridgeConfig
+cfg = BridgeConfig.load(sys.argv[2])
+print("Config (masked):", json.dumps(cfg.masked_dict(), ensure_ascii=False))
+PY
+    stayawake_status
+    ;;
+  logs)
+    echo "=== ${BRIDGE_LOG} (last 50 lines) ==="
+    tail -n 50 "${BRIDGE_LOG}" 2>/dev/null || echo "(empty)"
+    echo "=== ${ERR_LOG} (last 20 lines) ==="
+    tail -n 20 "${ERR_LOG}" 2>/dev/null || echo "(empty)"
+    ;;
+  stayawake)
+    sub="${2:-status}"
+    case "${sub}" in
+      on) stayawake_on ;;
+      off) stayawake_off ;;
+      status) stayawake_status ;;
+      *)
+        echo "Usage: $0 stayawake {on|off|status}" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  domain)
+    target="${2:-}"
+    if [[ "${target}" != "feishu" && "${target}" != "lark" ]]; then
+      echo "Usage: $0 domain {feishu|lark}" >&2
+      exit 1
+    fi
+    "${VENV_PY}" - "${BRIDGE_DIR}" "${CONFIG_FILE}" "${target}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from bridge_lib.env_config import BridgeConfig, domain_for_brand
+cfg = BridgeConfig.load(sys.argv[2])
+cfg.brand = sys.argv[3]
+cfg.domain = domain_for_brand(cfg.brand)
+cfg.save(sys.argv[2])
+print(f"Updated domain -> {cfg.brand} ({cfg.domain})")
+PY
+    ;;
+  pair-code)
+    "${VENV_PY}" - "${BRIDGE_DIR}" "${CONFIG_FILE}" <<'PY'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from bridge_lib.env_config import BridgeConfig
+cfg = BridgeConfig.load(sys.argv[2])
+if not os.path.exists(sys.argv[2]):
+    cfg.save(sys.argv[2])
+print(cfg.pairing_code)
+PY
+    ;;
+  scan)
+    "${VENV_PY}" - "${BRIDGE_DIR}" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from bridge_lib.session_manager import SessionManager
+sm = SessionManager()
+print(json.dumps(sm.scan(force=True), ensure_ascii=False, indent=2))
+PY
+    ;;
+  *)
+    echo "Usage: $0 {start|stop|restart|run|status|logs|pair-code|domain|stayawake|scan}" >&2
+    exit 1
+    ;;
+esac

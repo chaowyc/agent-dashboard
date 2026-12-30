@@ -1,0 +1,3 @@
+- insert:
+    - id: feishu-native-bridge
+      name: '@local/feishu-native-bridge'
