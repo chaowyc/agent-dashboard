@@ -4,6 +4,12 @@
 
 专为并行开启多个 **Antigravity CLI (`agy`)**、**OpenAI Codex (`codex`)**、**DeepSeek Harness (`dsh`)** 与 **Google Colab GPU** 任务设计的**零依赖本地可观测性看板、终端监控器与 Tailscale 移动网关**。
 
+![合成数据演示 · Codex 会话与子代理、DeepSeek 用量、项目总账](docs/agent-dashboard.gif)
+
+*合成数据演示 · Codex 会话与子代理、DeepSeek 用量、项目总账*
+
+[**用手机连接飞书 / Lark**](docs/FEISHU_SETUP.zh-CN.md) · 无需公网 IP，即可向本机的 Antigravity、Codex 和 DeepSeek 发送消息、查看进度。Antigravity 支持手机审批，Codex 和 DeepSeek 的工具审批在本机完成。
+
 后端完全基于 **Python 3.9+ 标准库**，前端采用原生 **ES Modules / HTML / CSS / SVG**，无需安装任何第三方 `pip` 运行时依赖或前端打包工具，100% 本地运行、零云端遥测上报。
 
 ---
@@ -62,7 +68,7 @@
 | **macOS** | ✅ 完整支持 | ✅ `select.kqueue` | ✅ 完整支持 | ✅ `iTerm2` + `tmux` + Codex/DeepSeek 原生 | ✅ `launchd` + `caffeinate` |
 | **Linux** | ✅ 完整支持 | ✅ `stat` 轮询回退 | ✅ 完整支持 | ✅ `tmux` + Codex/DeepSeek 原生 | ✅ `systemd --user` / 守护进程 |
 | **Windows (WSL2)** | ✅ 支持 | ✅ `stat` 轮询回退 | ✅ 支持 | ✅ WSL2 内 `tmux` + Codex CLI | ✅ `systemd --user` / 前台运行 |
-| **原生 Windows (`win32`)** | ❌ 暂不支持（请使用 WSL2） | ❌ | ❌ | ❌ | ❌ |
+| **原生 Windows (`win32`)** | 核心功能待验证，当前版本启动时会退出 | 未测试 | 安装器限制平台 | 未测试 | 未测试 |
 
 - **可选本机工具**（存在时自动识别，未安装时自动优雅降级）：
   - `agy` (`~/.gemini/antigravity-cli`)、`codex` (`~/.codex`)、`dsh` (`~/.dsh` 及解压 `.jsonl.zstd` 所需的 `zstd`)

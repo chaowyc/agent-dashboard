@@ -4,6 +4,12 @@
 
 A **zero-dependency** local observability dashboard, terminal monitor, and Tailscale mobile gateway for parallel **Antigravity CLI (`agy`)**, **OpenAI Codex (`codex`)**, **DeepSeek Harness (`dsh`)**, and **Google Colab GPU** workflows.
 
+![Demo with synthetic data · Codex sessions, DeepSeek usage and project totals](docs/agent-dashboard.gif)
+
+*Demo with synthetic data · Codex sessions, DeepSeek usage and project totals*
+
+[**Connect your phone via Feishu / Lark**](docs/FEISHU_SETUP.md) · Message local Antigravity, Codex and DeepSeek sessions and follow progress without a public IP. Approve Antigravity tool requests on your phone. Codex and DeepSeek approvals stay on your computer.
+
 Built entirely on the **Python 3.9+ standard library** and **vanilla ES Modules / HTML / CSS / SVG**—no `pip` runtime packages, no Node bundler, and zero cloud telemetry.
 
 ---
@@ -62,7 +68,7 @@ Built entirely on the **Python 3.9+ standard library** and **vanilla ES Modules 
 | **macOS** | ✅ Full | ✅ `select.kqueue` | ✅ Full | ✅ `iTerm2` + `tmux` + Codex/DeepSeek native | ✅ `launchd` + `caffeinate` |
 | **Linux** | ✅ Full | ✅ Stat-polling fallback | ✅ Full | ✅ `tmux` + Codex/DeepSeek native | ✅ `systemd --user` / daemon |
 | **Windows (WSL2)** | ✅ Supported | ✅ Stat-polling fallback | ✅ Supported | ✅ `tmux` + Codex CLI inside WSL2 | ✅ `systemd --user` / foreground |
-| **Native Windows (`win32`)** | ❌ Not supported (use WSL2) | ❌ | ❌ | ❌ | ❌ |
+| **Native Windows (`win32`)** | Core under test. Current release exits at startup | Not tested | Installer blocks native Windows | Not tested | Not tested |
 
 - **Optional Local Tools** (auto-detected when present; gracefully degraded when absent):
   - `agy` (`~/.gemini/antigravity-cli`)
