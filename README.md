@@ -181,6 +181,10 @@ python3 -m agy_dashboard.hooks --uninstall # Remove hook
 
 ### 2. Feishu / Lark Mobile Cockpit (Zero-Public-IP Live Chat & Remote Control)
 
+![Selecting a Codex session in Feishu, sending a test request and watching the card update](docs/feishu-remote.gif)
+
+*Simulated demo with synthetic data. Select a Codex session, ask it to run tests and follow the results in the same card.*
+
 Includes a full outbound WebSocket Long-Connection Feishu/Lark bridge so you can chat in real time from your phone with local **Antigravity (`agy`)**, **OpenAI Codex (`codex`)**, and **DeepSeek Harness (`dsh`)** sessions, watch live output in a single self-updating card, approve **Antigravity (`agy`)** tool confirmations with one tap (Codex & DeepSeek native adapters support real-time messaging, progress viewing, and `/stop` turn cancellation while keeping tool approvals local), and control Away Mode:
 
 ```bash

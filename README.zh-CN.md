@@ -175,6 +175,10 @@ python3 -m agy_dashboard.hooks --uninstall # 卸载钩子
 
 ### 2. 飞书 / Lark 手机实时对话驾驶舱（零公网 IP 实时聊天 & 远程控制）
 
+![在飞书中选择 Codex 会话、发送测试任务并查看卡片实时更新](docs/feishu-remote.gif)
+
+*模拟演示，使用合成数据。在手机上选中 Codex 会话，发消息让它运行测试，在同一张卡片里查看进度和结果。*
+
 内置完整的飞书 / Lark WebSocket 长连接桥接器，支持在手机飞书上直接与本机 **Antigravity (`agy`)**、**OpenAI Codex (`codex`)**、**DeepSeek Harness (`dsh`)** 实时对话、单卡原地秒级看执行输出、对 **Antigravity (`agy`)** 终端会话一键批准工具审批（Codex 与 DeepSeek 原生适配器支持实时发消息、看进展与 `/stop` 中断当前轮次，工具审批保持在本机完成），以及远程开关离开模式防休眠：
 
 ```bash
