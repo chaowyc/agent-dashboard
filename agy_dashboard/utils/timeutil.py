@@ -3,41 +3,56 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import re
 
 
 _MAX_SAFE_UTC_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z
+_ISO_FRAC_RE = re.compile(r"\.(\d+)(?=(?:Z|[+-]\d{2}:?\d{2})?$)")
 
 
 def parse_iso_utc(ts: str) -> int:
     """Convert strict ISO-8601 timestamp string to UTC epoch seconds (0 on failure or out-of-range)."""
-    if not ts:
+    ns = parse_iso_utc_ns(ts)
+    if ns <= 0:
         return 0
-    try:
-        if ts.endswith("Z"):
-            dt = datetime.fromisoformat(ts[:-1] + "+00:00")
-        else:
-            dt = datetime.fromisoformat(ts)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-        ep = int(dt.timestamp())
-        return ep if 0 <= ep <= _MAX_SAFE_UTC_EPOCH else 0
-    except Exception:
-        return 0
+    return ns // 1_000_000_000
 
 
 def parse_iso_utc_ms(ts: str) -> int:
     """Convert strict ISO-8601 timestamp string to UTC epoch milliseconds (0 on failure or out-of-range)."""
-    if not ts:
+    ns = parse_iso_utc_ns(ts)
+    if ns <= 0:
+        return 0
+    return (ns + 500_000) // 1_000_000
+
+
+def parse_iso_utc_ns(ts: str) -> int:
+    """Convert strict ISO-8601 timestamp string to exact UTC epoch nanoseconds across Python 3.9+."""
+    if not ts or not isinstance(ts, str):
         return 0
     try:
-        if ts.endswith("Z"):
-            dt = datetime.fromisoformat(ts[:-1] + "+00:00")
+        s = ts.strip()
+        m_frac = _ISO_FRAC_RE.search(s)
+        if m_frac:
+            frac_ns = int((m_frac.group(1)[:9]).ljust(9, "0"))
+            s_base = s[: m_frac.start()] + s[m_frac.end() :]
         else:
-            dt = datetime.fromisoformat(ts)
+            frac_ns = 0
+            s_base = s
+        if s_base.endswith("Z") or s_base.endswith("z"):
+            dt = datetime.fromisoformat(s_base[:-1] + "+00:00")
+        else:
+            dt = datetime.fromisoformat(s_base)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-        ms = round(dt.timestamp() * 1000)
-        return int(ms) if 0 <= ms <= _MAX_SAFE_UTC_EPOCH * 1000 else 0
+        dt_utc = dt.astimezone(timezone.utc)
+        epoch_start = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        delta = dt_utc.replace(microsecond=0) - epoch_start
+        whole_sec = delta.days * 86400 + delta.seconds
+        if whole_sec < 0 or whole_sec > _MAX_SAFE_UTC_EPOCH:
+            return 0
+        ns = whole_sec * 1_000_000_000 + frac_ns
+        return ns if 0 <= ns <= _MAX_SAFE_UTC_EPOCH * 1_000_000_000 else 0
     except Exception:
         return 0
 

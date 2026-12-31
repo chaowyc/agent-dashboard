@@ -1425,10 +1425,36 @@ class MobileGateway:
             for k, v in ccu_raw.items()
             if k not in ("timeline", "by_thread")
         }
+        def _is_task_warn(task: dict[str, Any]) -> bool:
+            return task.get("sync") in ("error", "retry") or task.get("phase") in ("failed", "stale", "lost")
+
+        def _compact_gpu_tasks(raw_tasks: Any, limit: int = 32) -> tuple[list[dict[str, Any]], int, bool, int]:
+            valid = [dict(t) for t in (raw_tasks or []) if isinstance(t, dict)]
+            total = len(valid)
+            warn_cnt = sum(1 for t in valid if _is_task_warn(t))
+            if total <= limit:
+                return valid, total, False, warn_cnt
+            chosen_idx: list[int] = [0]
+            for idx_t in range(1, total):
+                if len(chosen_idx) >= limit:
+                    break
+                if _is_task_warn(valid[idx_t]):
+                    chosen_idx.append(idx_t)
+            if len(chosen_idx) < limit:
+                chosen_set = set(chosen_idx)
+                for idx_t in range(1, total):
+                    if len(chosen_idx) >= limit:
+                        break
+                    if idx_t not in chosen_set:
+                        chosen_idx.append(idx_t)
+            chosen_idx.sort()
+            return [valid[i] for i in chosen_idx], total, True, warn_cnt
+
         vms_out: list[dict[str, Any]] = []
         for v in c.get("active_vms") or []:
             if not isinstance(v, dict):
                 continue
+            v_tasks, v_tasks_total, v_tasks_trunc, v_tasks_warn = _compact_gpu_tasks(v.get("tasks"), 32)
             vms_out.append(
                 {
                     "name": v.get("name") or "",
@@ -1461,7 +1487,10 @@ class MobileGateway:
                     "thread_title": v.get("thread_title") or "",
                     "thread_provider": v.get("thread_provider") or "",
                     "colab_run": v.get("colab_run"),
-                    "tasks": [dict(t) for t in (v.get("tasks") or [])[:32] if isinstance(t, dict)],
+                    "tasks": v_tasks,
+                    "tasks_total_count": v_tasks_total,
+                    "tasks_truncated": v_tasks_trunc,
+                    "tasks_warn_count": v_tasks_warn,
                     "stages": v.get("stages") or [],
                 }
             )
@@ -1475,7 +1504,11 @@ class MobileGateway:
             j_copy.pop("tail_lines", None)
             j_copy.pop("cmd", None)
             if "tasks" in j_copy:
-                j_copy["tasks"] = [dict(t) for t in (j_copy.get("tasks") or [])[:32] if isinstance(t, dict)]
+                j_tasks, j_tasks_total, j_tasks_trunc, j_tasks_warn = _compact_gpu_tasks(j_copy.get("tasks"), 32)
+                j_copy["tasks"] = j_tasks
+                j_copy["tasks_total_count"] = j_tasks_total
+                j_copy["tasks_truncated"] = j_tasks_trunc
+                j_copy["tasks_warn_count"] = j_tasks_warn
             jobs_out.append(j_copy)
         return _redact_mobile_value(
             {

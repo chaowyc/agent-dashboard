@@ -14,6 +14,7 @@ from .timeutil import (
     parse_iso_epoch,
     parse_iso_utc,
     parse_iso_utc_ms,
+    parse_iso_utc_ns,
 )
 
 
@@ -67,6 +68,7 @@ __all__ = [
     "parse_iso_epoch",
     "parse_iso_utc",
     "parse_iso_utc_ms",
+    "parse_iso_utc_ns",
     "redact_all_text",
     "redact_secret_text",
     "redact_secrets",

@@ -30,6 +30,7 @@ from .utils import (
     lru_set,
     parse_iso_utc as _parse_iso_epoch,
     parse_iso_utc_ms as _parse_iso_epoch_ms,
+    parse_iso_utc_ns as _parse_iso_epoch_ns,
     redact_all_text,
     redact_secret_text,
     run_cmd_pg,
@@ -59,9 +60,103 @@ def sanitize_preview(text: str, limit: int = 120) -> str:
     return first_line
 
 
-_CODEX_CACHE_VERSION = 6
-_DSH_CACHE_VERSION = 3
+_CODEX_CACHE_VERSION = 10
+_DSH_CACHE_VERSION = 6
 _EXT_CACHE_MAX_ENTRIES = 4096
+_SHELL_OP_CHARS = frozenset(";&|()<>")
+_SHELL_MULTI_OPS = (
+    "<<-",
+    "&>>",
+    "&&",
+    "||",
+    ";;",
+    "|&",
+    ">>",
+    "<<",
+    ">&",
+    "<&",
+    "<>",
+    ">|",
+    "&>",
+)
+_SHELL_CTRL_OPS = frozenset({";", ";;", "&", "&&", "|", "||", "|&", "(", ")"})
+
+
+def _posix_shell_tokens(line: str) -> list[tuple[str, bool]]:
+    """Tokenize a single shell line into `(unquoted_value, is_unquoted_operator)` pairs."""
+    out: list[tuple[str, bool]] = []
+    n = len(line)
+    i = 0
+    while i < n:
+        while i < n and line[i] in (" ", "\t", "\r"):
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        if line[i] in _SHELL_OP_CHARS:
+            matched_op = ""
+            for cand_op in _SHELL_MULTI_OPS:
+                if line.startswith(cand_op, i):
+                    matched_op = cand_op
+                    break
+            if not matched_op:
+                matched_op = line[i]
+            out.append((matched_op, True))
+            i += len(matched_op)
+            continue
+        buf: list[str] = []
+        while i < n and line[i] not in (" ", "\t", "\r") and line[i] not in _SHELL_OP_CHARS:
+            ch = line[i]
+            if ch == "$" and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                closed_ansi = False
+                while i < n:
+                    ach = line[i]
+                    if ach == "'":
+                        i += 1
+                        closed_ansi = True
+                        break
+                    if ach == "\\" and i + 1 < n:
+                        buf.append(line[i + 1])
+                        i += 2
+                        continue
+                    buf.append(ach)
+                    i += 1
+                if not closed_ansi:
+                    return []
+            elif ch == "'":
+                end_q = line.find("'", i + 1)
+                if end_q == -1:
+                    return []
+                buf.append(line[i + 1 : end_q])
+                i = end_q + 1
+            elif ch == '"':
+                i += 1
+                closed = False
+                while i < n:
+                    dch = line[i]
+                    if dch == '"':
+                        i += 1
+                        closed = True
+                        break
+                    if dch == "\\" and i + 1 < n and line[i + 1] in ('"', "\\", "$", "`"):
+                        buf.append(line[i + 1])
+                        i += 2
+                        continue
+                    buf.append(dch)
+                    i += 1
+                if not closed:
+                    return []
+            elif ch == "\\":
+                if i + 1 < n:
+                    buf.append(line[i + 1])
+                    i += 2
+                else:
+                    i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        out.append(("".join(buf), False))
+    return out
 
 
 def _colab_launches(tool: str, arguments: Any) -> list[str]:
@@ -93,31 +188,52 @@ def _colab_launches(tool: str, arguments: Any) -> list[str]:
     lines = command.replace("\\\n", "").splitlines()
     line = next((line for line in lines if line.strip() and not line.lstrip().startswith("#")
                  and not re.fullmatch(r"\s*set\s+-[eEuxo]+(?:\s+pipefail)?\s*", line)), "")
-    lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    try:
-        words = list(lexer)
-    except ValueError:
+    toks = _posix_shell_tokens(line)
+    if not toks:
         return []
-    if len(words) >= 3 and words[0] == "cd" and words[2] == "&&":
-        words = words[3:]
-    while words and (words[0] in ("exec", "env", "nohup") or re.fullmatch(r"[A-Za-z_]\w*=.*", words[0])):
-        words = words[1:]
-    if words and re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(words[0])):
-        words = words[1:]
-    if len(words) < 3 or os.path.basename(words[0]) != "colab-run" or words[1] != "run":
+    if len(toks) >= 3 and toks[0] == ("cd", False) and not toks[1][1] and toks[2] == ("&&", True):
+        toks = toks[3:]
+    while toks and not toks[0][1] and (
+        toks[0][0] in ("exec", "env", "nohup") or re.fullmatch(r"[A-Za-z_]\w*=.*", toks[0][0])
+    ):
+        toks = toks[1:]
+    if toks and not toks[0][1] and re.fullmatch(r"python(?:3(?:\.\d+)?)?", os.path.basename(toks[0][0])):
+        toks = toks[1:]
+    if (
+        len(toks) < 3
+        or toks[0][1]
+        or toks[1][1]
+        or os.path.basename(toks[0][0]) != "colab-run"
+        or toks[1][0] != "run"
+    ):
         return []
-    for pos, word in enumerate(words[2:], 2):
-        if word == "--" or re.fullmatch(r"[;&|<>()]+", word):
-            break
-        if word in ("-s", "--session") and pos + 1 < len(words):
-            session = words[pos + 1]
-        elif word.startswith("--session="):
-            session = word.partition("=")[2]
-        else:
+    session = ""
+    pos = 2
+    while pos < len(toks):
+        word, is_op = toks[pos]
+        if is_op:
+            if word in _SHELL_CTRL_OPS:
+                break
+            # Unquoted redirection operator (`>`, `>>`, `<`, `>&`, `<&`, `<>`, `>|`, `&>`, `&>>`): skip operator + target operand
+            pos += 2
             continue
-        return [session] if re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", session) else []
-    return []
+        if word == "--":
+            break
+        # Unquoted IO-number (`2` in `2>/dev/null` or `2>&1`) immediately preceding an unquoted redirection operator
+        if word.isdigit() and pos + 1 < len(toks) and toks[pos + 1][1] and toks[pos + 1][0] not in _SHELL_CTRL_OPS:
+            pos += 3
+            continue
+        if word == "--alongside-run" or word.startswith("--alongside-run="):
+            return []
+        if not session:
+            if word in ("-s", "--session") and pos + 1 < len(toks) and not toks[pos + 1][1]:
+                session = toks[pos + 1][0]
+                pos += 2
+                continue
+            if word.startswith("--session="):
+                session = word.partition("=")[2]
+        pos += 1
+    return [session] if session and re.fullmatch(r"[a-z][a-z0-9_-]{1,31}", session) else []
 
 
 def _atomic_write_json_0600(path: str, payload: dict[str, Any]) -> None:
@@ -379,7 +495,9 @@ _PII_TOKEN_RE = re.compile(
 _MIN_SAFE_EPOCH = 946_684_800       # 2000-01-01T00:00:00Z
 _MAX_SAFE_EPOCH = 4_102_444_800     # 2100-01-01T00:00:00Z
 _MAX_SAFE_EPOCH_MS = _MAX_SAFE_EPOCH * 1000
+_MAX_SAFE_EPOCH_NS = _MAX_SAFE_EPOCH * 1_000_000_000
 _MAX_SAFE_WINDOW_MINS = 525_600     # 365 days
+_EXACT_INT_STR_RE = re.compile(r"^[+-]?\d+$")
 
 
 def _safe_finite_float(val: Any) -> float | None:
@@ -402,6 +520,29 @@ def _safe_bounded_int(val: Any, lo: int, hi: int) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return iv if lo <= iv <= hi else None
+
+
+def _strict_exact_int(val: Any, lo: int, hi: int) -> int | None:
+    """Require an exact integer (rejecting booleans and fractional floats/strings) within [lo, hi]."""
+    if val is None or isinstance(val, bool):
+        return None
+    if type(val) is int:
+        return val if lo <= val <= hi else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        iv = int(val)
+        return iv if lo <= iv <= hi else None
+    if isinstance(val, str):
+        s = val.strip()
+        if not _EXACT_INT_STR_RE.fullmatch(s):
+            return None
+        try:
+            iv = int(s)
+        except (ValueError, OverflowError):
+            return None
+        return iv if lo <= iv <= hi else None
+    return None
 
 
 def _safe_epoch_to_iso_utc(ep: Any) -> str:
@@ -453,6 +594,29 @@ def _sanitize_quota_limit_name(raw_name: Any) -> str:
     return cand
 
 
+def _extract_provider_aliases(
+    raw: dict[str, Any],
+    keys: tuple[str, ...] = ("model_provider", "modelProvider", "provider"),
+    *,
+    reject_null: bool = True,
+) -> tuple[bool, list[str]]:
+    """Inspect every supplied provider alias independently; fail if any supplied alias has a non-string value."""
+    vals: list[str] = []
+    for k in keys:
+        if k in raw:
+            val = raw[k]
+            if val is None:
+                if reject_null:
+                    return False, []
+                continue
+            if not isinstance(val, str):
+                return False, []
+            v = val.strip()
+            if v:
+                vals.append(v)
+    return True, vals
+
+
 def _file_prefix_digest(path: str, nbytes: int) -> str:
     if nbytes <= 0:
         return ""
@@ -480,9 +644,9 @@ def _normalize_codex_rate_window(raw_win: Any) -> dict[str, Any] | None:
         else raw_win.get("usedPercent")
     )
     used_f = _safe_finite_float(used_raw)
-    if used_f is None or used_f < 0.0 or used_f > 1000.0:
+    if used_f is None or used_f < 0.0 or used_f > 100.0:
         return None
-    used_pct = min(100.0, used_f)
+    used_pct = used_f
 
     mins_raw = (
         raw_win.get("window_minutes")
@@ -494,9 +658,9 @@ def _normalize_codex_rate_window(raw_win: Any) -> dict[str, Any] | None:
         )
     )
     if mins_raw is None:
-        win_mins = 0
+        win_mins: int | None = None
     else:
-        wm = _safe_bounded_int(mins_raw, 0, _MAX_SAFE_WINDOW_MINS)
+        wm = _strict_exact_int(mins_raw, 1, _MAX_SAFE_WINDOW_MINS)
         if wm is None:
             return None
         win_mins = wm
@@ -506,10 +670,17 @@ def _normalize_codex_rate_window(raw_win: Any) -> dict[str, Any] | None:
         if raw_win.get("resets_at") is not None
         else raw_win.get("resetsAt")
     )
-    if resets_raw in (None, 0, "", "0"):
+    if isinstance(resets_raw, bool):
+        return None
+    if (
+        resets_raw is None
+        or resets_raw in ("", "0")
+        or (type(resets_raw) is int and resets_raw == 0)
+        or (isinstance(resets_raw, float) and resets_raw == 0.0)
+    ):
         resets_at = 0
     else:
-        ra = _safe_bounded_int(resets_raw, _MIN_SAFE_EPOCH, _MAX_SAFE_EPOCH)
+        ra = _strict_exact_int(resets_raw, _MIN_SAFE_EPOCH, _MAX_SAFE_EPOCH)
         if ra is None:
             return None
         resets_at = ra
@@ -543,10 +714,12 @@ def _normalize_codex_rate_limit_record(
     fallback_limit_id: str = "codex",
     *,
     observed_at_ms: Any = None,
+    observed_at_ns: Any = None,
     line_seq: int = 0,
     archived_file: bool = False,
     source_rank: int = 2,
     origin_path: str = "",
+    model_provider: str = "",
 ) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         return None
@@ -560,6 +733,13 @@ def _normalize_codex_rate_limit_record(
     )
     if obs_ms is None or obs_ms < obs_sec * 1000:
         obs_ms = obs_sec * 1000
+    obs_ns = _safe_bounded_int(
+        observed_at_ns if observed_at_ns is not None else raw.get("observed_at_ns"),
+        0,
+        _MAX_SAFE_EPOCH_NS,
+    )
+    if obs_ns is None or obs_ns < obs_sec * 1_000_000_000:
+        obs_ns = obs_ms * 1_000_000
 
     seq_val = _safe_bounded_int(
         line_seq if line_seq else raw.get("line_seq", 0),
@@ -573,6 +753,20 @@ def _normalize_codex_rate_limit_record(
         3,
     ) or 2
     orig_p = str(origin_path or raw.get("origin_path") or "")
+    ok_aliases, raw_obs_aliases = _extract_provider_aliases(raw)
+    if not ok_aliases:
+        return None
+    caller_prov = str(model_provider or "").strip()
+    # Reject explicitly third-party quota observations across ALL supplied aliases and caller context.
+    if any(p.lower() != "openai" for p in raw_obs_aliases) or (
+        caller_prov and caller_prov.lower() != "openai"
+    ):
+        return None
+    prov_val = (
+        "openai"
+        if (any(p.lower() == "openai" for p in raw_obs_aliases) or caller_prov.lower() == "openai")
+        else ""
+    )
 
     raw_lid = raw.get("limit_id") if raw.get("limit_id") is not None else raw.get("limitId")
     limit_id = _sanitize_quota_limit_id(raw_lid, fallback=fallback_limit_id)
@@ -661,11 +855,29 @@ def _normalize_codex_rate_limit_record(
         "rate_limit_reached_type": reached_type,
         "observed_at": obs_sec,
         "observed_at_ms": obs_ms,
+        "observed_at_ns": obs_ns,
         "line_seq": seq_val,
         "archived_file": arch_val,
         "source_rank": rank_val,
         "origin_path": orig_p,
+        "model_provider": prov_val,
     }
+
+
+def _rate_limit_tie_fingerprint(rec: dict[str, Any]) -> tuple[Any, ...]:
+    """Scan-order-independent canonical tie-breaker covering all output-affecting fields."""
+    return (
+        1 if rec.get("explicit_null_clear") else 0,
+        1 if rec.get("spend_control_reached") else 0,
+        str(rec.get("rate_limit_reached_type") or ""),
+        str(rec.get("plan_type") or ""),
+        str(rec.get("limit_name") or ""),
+        str(rec.get("limit_id") or ""),
+        json.dumps(rec.get("primary"), sort_keys=True, separators=(",", ":")),
+        json.dumps(rec.get("secondary"), sort_keys=True, separators=(",", ":")),
+        json.dumps(rec.get("credits"), sort_keys=True, separators=(",", ":")),
+        str(rec.get("origin_path") or ""),
+    )
 
 
 def _should_replace_codex_rate_limit(
@@ -685,14 +897,16 @@ def _should_replace_codex_rate_limit(
 
     cand_ms = int(cand.get("observed_at_ms") or (int(cand.get("observed_at") or 0) * 1000))
     prev_ms = int(prev.get("observed_at_ms") or (int(prev.get("observed_at") or 0) * 1000))
+    cand_ns = int(cand.get("observed_at_ns") or (cand_ms * 1_000_000))
+    prev_ns = int(prev.get("observed_at_ns") or (prev_ms * 1_000_000))
     cand_key = (
-        cand_ms,
+        cand_ns,
         0 if cand.get("archived_file") else 1,
         cand_src,
         int(cand.get("line_seq") or 0),
     )
     prev_key = (
-        prev_ms,
+        prev_ns,
         0 if prev.get("archived_file") else 1,
         prev_src,
         int(prev.get("line_seq") or 0),
@@ -717,64 +931,98 @@ def _should_replace_codex_rate_limit(
     if prev_meaningful and not cand_meaningful:
         return False
 
-    return cand_key >= prev_key
+    if cand_key != prev_key:
+        return cand_key > prev_key
+    return _rate_limit_tie_fingerprint(cand) > _rate_limit_tie_fingerprint(prev)
+
+
+def _validate_codex_rpc_rate_limits(
+    raw_rpc: Any,
+    observed_at: int,
+) -> tuple[bool, dict[str, dict[str, Any]]]:
+    """Validate and extract RPC rate limits; reject entire payload if any present entry is malformed."""
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_rpc, dict):
+        return False, out
+    obs_sec = _safe_bounded_int(observed_at, 0, _MAX_SAFE_EPOCH) or 0
+    obs_ms = obs_sec * 1000
+    obs_ns = obs_sec * 1_000_000_000
+    by_id_keys: set[str] = set()
+    saw_candidate = False
+    by_id = (
+        raw_rpc.get("rateLimitsByLimitId")
+        if "rateLimitsByLimitId" in raw_rpc
+        else raw_rpc.get("rate_limits_by_limit_id")
+    )
+    if by_id is not None:
+        if not isinstance(by_id, dict):
+            return False, {}
+        for seq_idx, (k, v) in enumerate(by_id.items(), 1):
+            saw_candidate = True
+            rec = _normalize_codex_rate_limit_record(
+                v,
+                obs_sec,
+                fallback_limit_id=str(k or "codex"),
+                observed_at_ms=obs_ms,
+                observed_at_ns=obs_ns,
+                line_seq=seq_idx,
+                archived_file=False,
+                source_rank=3,
+                model_provider="openai",
+            )
+            if rec is None:
+                return False, {}
+            lid = rec["limit_id"]
+            by_id_keys.add(lid)
+            if _should_replace_codex_rate_limit(out.get(lid), rec):
+                out[lid] = rec
+    has_single_key = "rateLimits" in raw_rpc or "rate_limits" in raw_rpc
+    single = raw_rpc.get("rateLimits") if "rateLimits" in raw_rpc else raw_rpc.get("rate_limits")
+    if has_single_key and single is not None:
+        if not isinstance(single, dict):
+            return False, {}
+        saw_candidate = True
+        rec = _normalize_codex_rate_limit_record(
+            single,
+            obs_sec,
+            observed_at_ms=obs_ms,
+            observed_at_ns=obs_ns,
+            line_seq=0,
+            archived_file=False,
+            source_rank=3,
+            model_provider="openai",
+        )
+        if rec is None:
+            return False, {}
+        lid = rec["limit_id"]
+        if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
+            out[lid] = rec
+    elif "primary" in raw_rpc or "secondary" in raw_rpc or "credits" in raw_rpc:
+        saw_candidate = True
+        rec = _normalize_codex_rate_limit_record(
+            raw_rpc,
+            obs_sec,
+            observed_at_ms=obs_ms,
+            observed_at_ns=obs_ns,
+            line_seq=0,
+            archived_file=False,
+            source_rank=3,
+            model_provider="openai",
+        )
+        if rec is None:
+            return False, {}
+        lid = rec["limit_id"]
+        if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
+            out[lid] = rec
+    return (saw_candidate and bool(out)), out
 
 
 def _extract_codex_rpc_rate_limits(
     raw_rpc: Any,
     observed_at: int,
 ) -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    if not isinstance(raw_rpc, dict):
-        return out
-    obs_sec = _safe_bounded_int(observed_at, 0, _MAX_SAFE_EPOCH) or 0
-    obs_ms = obs_sec * 1000
-    by_id_keys: set[str] = set()
-    by_id = raw_rpc.get("rateLimitsByLimitId") or raw_rpc.get("rate_limits_by_limit_id")
-    if isinstance(by_id, dict):
-        for seq_idx, (k, v) in enumerate(by_id.items(), 1):
-            rec = _normalize_codex_rate_limit_record(
-                v,
-                obs_sec,
-                fallback_limit_id=str(k or "codex"),
-                observed_at_ms=obs_ms,
-                line_seq=seq_idx,
-                archived_file=False,
-                source_rank=3,
-            )
-            if rec is not None:
-                lid = rec["limit_id"]
-                by_id_keys.add(lid)
-                if _should_replace_codex_rate_limit(out.get(lid), rec):
-                    out[lid] = rec
-    single = raw_rpc.get("rateLimits") or raw_rpc.get("rate_limits")
-    if isinstance(single, dict):
-        rec = _normalize_codex_rate_limit_record(
-            single,
-            obs_sec,
-            observed_at_ms=obs_ms,
-            line_seq=0,
-            archived_file=False,
-            source_rank=3,
-        )
-        if rec is not None:
-            lid = rec["limit_id"]
-            if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
-                out[lid] = rec
-    elif "primary" in raw_rpc or "secondary" in raw_rpc or "credits" in raw_rpc:
-        rec = _normalize_codex_rate_limit_record(
-            raw_rpc,
-            obs_sec,
-            observed_at_ms=obs_ms,
-            line_seq=0,
-            archived_file=False,
-            source_rank=3,
-        )
-        if rec is not None:
-            lid = rec["limit_id"]
-            if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
-                out[lid] = rec
-    return out
+    ok_rpc, parsed = _validate_codex_rpc_rate_limits(raw_rpc, observed_at)
+    return parsed if ok_rpc else {}
 
 
 def _codex_window_meta(
@@ -884,7 +1132,7 @@ def _build_codex_quota_summary(
             w = _normalize_codex_rate_window(rec.get(slot))
             if not isinstance(w, dict):
                 continue
-            win_mins = int(w["window_minutes"])
+            win_mins = int(w["window_minutes"] or 0)
             resets_at = int(w["resets_at"])
             raw_used_pct = float(w["used_percent"])
             raw_used_frac = raw_used_pct / 100.0
@@ -1125,6 +1373,8 @@ class _CodexRolloutCache:
     agent_path: str = ""
     cwd: str = ""
     model_provider: str = ""
+    active_provider: str = ""
+    providers_seen: list[str] = field(default_factory=list)
     current_model: str = ""
     first_prompt: str = ""
     meta_seen: bool = False
@@ -1182,13 +1432,26 @@ def _merge_same_session_entries(
     else:
         merged_steps = list(pri.steps)
 
-    sec_is_tp = bool(sec.model_provider.strip() and sec.model_provider.strip().lower() != "openai")
-    pri_is_tp = bool(pri.model_provider.strip() and pri.model_provider.strip().lower() != "openai")
-    merged_rl: dict[str, dict[str, Any]] = {} if sec_is_tp else dict(sec.rate_limits)
-    if not pri_is_tp:
-        for lid, rl_rec in pri.rate_limits.items():
+    merged_rl: dict[str, dict[str, Any]] = {}
+    for src_ent in (sec, pri):
+        for lid, rl_rec in src_ent.rate_limits.items():
+            rl_p = str(rl_rec.get("model_provider") or "").strip().lower()
+            if rl_p and rl_p != "openai":
+                continue
+            if not rl_p:
+                ent_provs = {p.strip().lower() for p in src_ent.providers_seen if p.strip()}
+                if src_ent.model_provider.strip():
+                    ent_provs.add(src_ent.model_provider.strip().lower())
+                if any(p != "openai" for p in ent_provs):
+                    continue
             if _should_replace_codex_rate_limit(merged_rl.get(lid), rl_rec):
                 merged_rl[lid] = dict(rl_rec)
+
+    merged_provs: list[str] = []
+    for p_item in [*pri.providers_seen, *sec.providers_seen, pri.model_provider, sec.model_provider]:
+        p_norm = str(p_item or "").strip().lower()
+        if p_norm and p_norm not in merged_provs:
+            merged_provs.append(p_norm)
 
     return _CodexRolloutCache(
         path=pri.path,
@@ -1206,6 +1469,8 @@ def _merge_same_session_entries(
         agent_path=pri.agent_path or sec.agent_path,
         cwd=pri.cwd or sec.cwd,
         model_provider=pri.model_provider or sec.model_provider,
+        active_provider=pri.active_provider or sec.active_provider,
+        providers_seen=merged_provs,
         current_model=pri.current_model or sec.current_model,
         first_prompt=pri.first_prompt or sec.first_prompt,
         meta_seen=pri.meta_seen or sec.meta_seen,
@@ -1256,28 +1521,46 @@ class CodexCollector:
         self._ps_running_count: int = 0
         self._rpc_quota_lock = threading.Lock()
         self._rpc_quota_raw: dict[str, Any] | None = None
+        self._rpc_quota_map: dict[str, dict[str, Any]] = {}
         self._rpc_quota_observed_at: int = 0
         self._rpc_quota_checked_mono: float = 0.0
         self._rpc_quota_inflight: bool = False
         self._rpc_quota_gen: int = 0
         self._rpc_quota_applied_gen: int = 0
         self._rpc_quota_inflight_gen: int = 0
+        self._rpc_cache_dirty: bool = False
 
     def _poll_rpc_rate_limits_once(self, obs_epoch: int, req_gen: int) -> None:
         try:
             rl = read_codex_rate_limits_rpc(self.codex_dir, timeout=0.35)
         except Exception:
             rl = None
+        ok_rpc, parsed_map = (
+            _validate_codex_rpc_rate_limits(rl, obs_epoch) if isinstance(rl, dict) else (False, {})
+        )
+        save_needed = False
         with self._rpc_quota_lock:
             if self._rpc_quota_inflight_gen == req_gen:
                 self._rpc_quota_inflight = False
             if req_gen < self._rpc_quota_applied_gen:
                 return
             self._rpc_quota_checked_mono = time.monotonic()
-            if isinstance(rl, dict):
+            # Preserve the last valid RPC quota map if the latest RPC response failed or contained malformed windows.
+            if ok_rpc and parsed_map:
                 self._rpc_quota_raw = rl
+                merged_map = dict(self._rpc_quota_map)
+                for lid, rec in parsed_map.items():
+                    if _should_replace_codex_rate_limit(merged_map.get(lid), rec):
+                        merged_map[lid] = rec
+                self._rpc_quota_map = merged_map
                 self._rpc_quota_observed_at = obs_epoch
                 self._rpc_quota_applied_gen = req_gen
+                self._rpc_cache_dirty = True
+                save_needed = True
+        if save_needed and self.cache_path:
+            with self._lock:
+                if self._rpc_cache_dirty:
+                    self._save_disk_cache()
 
     def _get_rpc_rate_limits(
         self,
@@ -1291,39 +1574,43 @@ class CodexCollector:
         sock_p = os.path.join(self.codex_dir, "app-server-control", "app-server-control.sock")
         try:
             os.stat(sock_p)
+            sock_exists = True
         except OSError:
-            return {}
+            sock_exists = False
 
-        if force_refresh:
-            with self._rpc_quota_lock:
-                self._rpc_quota_gen += 1
-                fg_gen = self._rpc_quota_gen
-                self._rpc_quota_applied_gen = fg_gen
-            self._poll_rpc_rate_limits_once(now_sec, fg_gen)
-        else:
-            now_mono = time.monotonic()
-            bg_gen = 0
-            with self._rpc_quota_lock:
-                if (
-                    not self._rpc_quota_inflight
-                    and (
-                        self._rpc_quota_checked_mono <= 0.0
-                        or (now_mono - self._rpc_quota_checked_mono) >= self._RPC_QUOTA_TTL_SEC
-                    )
-                ):
+        if sock_exists:
+            if force_refresh:
+                with self._rpc_quota_lock:
                     self._rpc_quota_gen += 1
-                    bg_gen = self._rpc_quota_gen
-                    self._rpc_quota_inflight = True
-                    self._rpc_quota_inflight_gen = bg_gen
-            if bg_gen > 0:
-                threading.Thread(
-                    target=self._poll_rpc_rate_limits_once,
-                    args=(now_sec, bg_gen),
-                    name="codex-rpc-quota",
-                    daemon=True,
-                ).start()
+                    fg_gen = self._rpc_quota_gen
+                    self._rpc_quota_applied_gen = fg_gen
+                self._poll_rpc_rate_limits_once(now_sec, fg_gen)
+            else:
+                now_mono = time.monotonic()
+                bg_gen = 0
+                with self._rpc_quota_lock:
+                    if (
+                        not self._rpc_quota_inflight
+                        and (
+                            self._rpc_quota_checked_mono <= 0.0
+                            or (now_mono - self._rpc_quota_checked_mono) >= self._RPC_QUOTA_TTL_SEC
+                        )
+                    ):
+                        self._rpc_quota_gen += 1
+                        bg_gen = self._rpc_quota_gen
+                        self._rpc_quota_inflight = True
+                        self._rpc_quota_inflight_gen = bg_gen
+                if bg_gen > 0:
+                    threading.Thread(
+                        target=self._poll_rpc_rate_limits_once,
+                        args=(now_sec, bg_gen),
+                        name="codex-rpc-quota",
+                        daemon=True,
+                    ).start()
 
         with self._rpc_quota_lock:
+            if self._rpc_quota_map:
+                return {k: dict(v) for k, v in self._rpc_quota_map.items()}
             raw_cached = self._rpc_quota_raw
             obs_cached = self._rpc_quota_observed_at or now_sec
         if not isinstance(raw_cached, dict):
@@ -1343,6 +1630,57 @@ class CodexCollector:
             return
         if not isinstance(raw, dict) or raw.get("version") != _CODEX_CACHE_VERSION:
             return
+        rpc_q = raw.get("rpc_quota")
+        if isinstance(rpc_q, dict) and isinstance(rpc_q.get("records"), dict):
+            try:
+                rpc_obs = _safe_bounded_int(rpc_q.get("observed_at"), 0, _MAX_SAFE_EPOCH) or 0
+                loaded_rpc_map: dict[str, dict[str, Any]] = {}
+                for rk, rv in rpc_q["records"].items():
+                    if not isinstance(rv, dict):
+                        continue
+                    try:
+                        if "line_seq" not in rv:
+                            lseq_val = 0
+                        else:
+                            lseq_checked = _strict_exact_int(rv["line_seq"], 0, 1_000_000_000)
+                            if lseq_checked is None:
+                                continue
+                            lseq_val = lseq_checked
+                        ts_bounds_ok = True
+                        for ts_k, ts_min, ts_max in (
+                            ("observed_at", 0, _MAX_SAFE_EPOCH),
+                            ("observed_at_ms", 0, _MAX_SAFE_EPOCH_MS),
+                            ("observed_at_ns", 0, _MAX_SAFE_EPOCH_NS),
+                            ("source_rank", 1, 3),
+                        ):
+                            if ts_k in rv and _strict_exact_int(rv[ts_k], ts_min, ts_max) is None:
+                                ts_bounds_ok = False
+                                break
+                        if not ts_bounds_ok:
+                            continue
+                        norm_rpc = _normalize_codex_rate_limit_record(
+                            rv,
+                            rv.get("observed_at", rpc_obs),
+                            fallback_limit_id=str(rk or "codex"),
+                            observed_at_ms=rv.get("observed_at_ms"),
+                            observed_at_ns=rv.get("observed_at_ns"),
+                            line_seq=lseq_val,
+                            archived_file=False,
+                            source_rank=3,
+                            model_provider="openai",
+                        )
+                        if norm_rpc is not None:
+                            lid_r = norm_rpc["limit_id"]
+                            if _should_replace_codex_rate_limit(loaded_rpc_map.get(lid_r), norm_rpc):
+                                loaded_rpc_map[lid_r] = norm_rpc
+                    except Exception:
+                        continue
+                if loaded_rpc_map:
+                    with self._rpc_quota_lock:
+                        self._rpc_quota_map = loaded_rpc_map
+                        self._rpc_quota_observed_at = rpc_obs
+            except Exception:
+                pass
         files = raw.get("files")
         if not isinstance(files, dict):
             return
@@ -1382,7 +1720,11 @@ class CodexCollector:
                         max(0, int(raw_tsig[4])),
                     )
                     s_prov = (
-                        str(s[10] if len(s) == 11 and not str(s[10]).startswith("/") else (s[11] if len(s) > 11 else (rec.get("model_provider") or "")))
+                        str(
+                            s[10]
+                            if len(s) == 11 and not str(s[10]).startswith("/")
+                            else (s[11] if len(s) > 11 else "")
+                        )
                     )
                     steps.append(
                         (
@@ -1406,16 +1748,53 @@ class CodexCollector:
                     for k, v in rec["rate_limits"].items():
                         if not isinstance(v, dict):
                             continue
-                        norm = _normalize_codex_rate_limit_record(
-                            v,
-                            v.get("observed_at", 0),
-                            fallback_limit_id=str(k or "codex"),
-                            observed_at_ms=v.get("observed_at_ms"),
-                            line_seq=int(v.get("line_seq") or 0),
-                            archived_file=is_arch_rec,
-                        )
+                        try:
+                            if "line_seq" not in v:
+                                vseq_val = 0
+                            else:
+                                vseq_checked = _strict_exact_int(v["line_seq"], 0, 1_000_000_000)
+                                if vseq_checked is None:
+                                    continue
+                                vseq_val = vseq_checked
+                            v_bounds_ok = True
+                            for ts_k, ts_min, ts_max in (
+                                ("observed_at", 0, _MAX_SAFE_EPOCH),
+                                ("observed_at_ms", 0, _MAX_SAFE_EPOCH_MS),
+                                ("observed_at_ns", 0, _MAX_SAFE_EPOCH_NS),
+                                ("source_rank", 1, 3),
+                            ):
+                                if ts_k in v and _strict_exact_int(v[ts_k], ts_min, ts_max) is None:
+                                    v_bounds_ok = False
+                                    break
+                            if not v_bounds_ok:
+                                continue
+                            norm = _normalize_codex_rate_limit_record(
+                                v,
+                                v.get("observed_at", 0),
+                                fallback_limit_id=str(k or "codex"),
+                                observed_at_ms=v.get("observed_at_ms"),
+                                observed_at_ns=v.get("observed_at_ns"),
+                                line_seq=vseq_val,
+                                archived_file=is_arch_rec,
+                                origin_path=str(v.get("origin_path") or rec.get("path") or p),
+                                model_provider=str(v.get("model_provider") or ""),
+                            )
+                        except Exception:
+                            continue
                         if norm is not None:
+                            norm_p = str(norm.get("model_provider") or "").strip().lower()
+                            if norm_p and norm_p != "openai":
+                                continue
                             rl_loaded[norm["limit_id"]] = norm
+
+                loaded_provs: list[str] = []
+                for pv in (rec.get("providers_seen") or []):
+                    pv_s = str(pv or "").strip().lower()
+                    if pv_s and pv_s not in loaded_provs:
+                        loaded_provs.append(pv_s)
+                mp_loaded = str(rec.get("model_provider") or "")
+                if mp_loaded.strip() and mp_loaded.strip().lower() not in loaded_provs:
+                    loaded_provs.append(mp_loaded.strip().lower())
 
                 ent = _CodexRolloutCache(
                     path=str(rec.get("path") or p),
@@ -1432,7 +1811,9 @@ class CodexCollector:
                     agent_nickname=str(rec.get("agent_nickname") or ""),
                     agent_path=str(rec.get("agent_path") or ""),
                     cwd=str(rec.get("cwd") or ""),
-                    model_provider=str(rec.get("model_provider") or ""),
+                    model_provider=mp_loaded,
+                    active_provider=str(rec.get("active_provider") if "active_provider" in rec else mp_loaded),
+                    providers_seen=loaded_provs,
                     current_model=str(rec.get("current_model") or ""),
                     first_prompt=sanitize_preview(str(rec.get("first_prompt") or "")),
                     meta_seen=bool(rec.get("meta_seen", False)),
@@ -1477,6 +1858,8 @@ class CodexCollector:
                 "agent_path": ent.agent_path,
                 "cwd": ent.cwd,
                 "model_provider": ent.model_provider,
+                "active_provider": ent.active_provider,
+                "providers_seen": list(ent.providers_seen),
                 "current_model": ent.current_model,
                 "first_prompt": sanitize_preview(ent.first_prompt),
                 "meta_seen": ent.meta_seen,
@@ -1500,16 +1883,24 @@ class CodexCollector:
                         s[8] if len(s) > 8 else 0,
                         list(s[9]) if len(s) > 9 and isinstance(s[9], (list, tuple)) else [0, 0, 0, 0, 0],
                         ent.path,
-                        str(s[11]) if len(s) > 11 else ent.model_provider,
+                        str(s[11]) if len(s) > 11 else "",
                     ]
                     for s in ent.steps
                 ],
                 "colab_launches": ent.colab_launches,
                 "rate_limits": ent.rate_limits,
             }
+        with self._rpc_quota_lock:
+            rpc_obs_out = int(self._rpc_quota_observed_at or 0)
+            rpc_map_out = {k: dict(v) for k, v in self._rpc_quota_map.items()}
+            self._rpc_cache_dirty = False
         _atomic_write_json_0600(
             self.cache_path,
-            {"version": _CODEX_CACHE_VERSION, "files": files_out},
+            {
+                "version": _CODEX_CACHE_VERSION,
+                "files": files_out,
+                "rpc_quota": {"observed_at": rpc_obs_out, "records": rpc_map_out},
+            },
         )
         self._cache_dirty = False
 
@@ -1764,7 +2155,7 @@ class CodexCollector:
                 b'"token_count"' not in raw_line
                 and b'"turn_context"' not in raw_line
                 and b'"thread_settings_applied"' not in raw_line
-                and not (not entry.own_meta_seen and b'"session_meta"' in raw_line)
+                and b'"session_meta"' not in raw_line
                 and not need_user
                 and not (b'"function_call"' in raw_line and b'colab-run' in raw_line)
             ):
@@ -1807,21 +2198,53 @@ class CodexCollector:
                             fk_d.get("parent_thread_id") or fk_d.get("thread_id") or ""
                         ).strip()
 
+                was_first_meta = not entry.meta_seen
+                ok_mp, meta_aliases = _extract_provider_aliases(pl, reject_null=False)
+                if not ok_mp:
+                    meta_prov = "invalid_provider"
+                    meta_aliases = ["invalid_provider"]
+                else:
+                    non_oa_meta = [p for p in meta_aliases if p.lower() != "openai"]
+                    meta_prov = non_oa_meta[0] if non_oa_meta else (meta_aliases[0] if meta_aliases else "")
+                for mp_a in meta_aliases:
+                    if mp_a.lower() not in entry.providers_seen:
+                        entry.providers_seen.append(mp_a.lower())
+                if was_first_meta and meta_prov:
+                    # Only backfill untagged lines emitted BEFORE the very first session_meta in this file.
+                    if entry.steps:
+                        entry.steps = [
+                            (*st_r[:11], meta_prov) if (len(st_r) > 11 and not st_r[11]) else st_r
+                            for st_r in entry.steps
+                        ]
+                    if entry.rate_limits:
+                        if meta_prov.lower() != "openai":
+                            entry.rate_limits = {
+                                k_rl: v_rl
+                                for k_rl, v_rl in entry.rate_limits.items()
+                                if str(v_rl.get("model_provider") or "").strip().lower() == "openai"
+                            }
+                        else:
+                            for v_rl in entry.rate_limits.values():
+                                if not v_rl.get("model_provider"):
+                                    v_rl["model_provider"] = meta_prov
+                entry.active_provider = meta_prov
+                entry.meta_seen = True
+
                 # Replayed ancestor session_meta in a forked/subagent file whose filename carries file_uuid
                 if file_uuid and meta_id and meta_id != file_uuid:
-                    entry.meta_seen = True
                     if not is_subagent and not entry.parent_id and not entry.forked_from_id:
                         entry.forked_from_id = meta_id
                     if pl.get("cwd") and not entry.cwd:
                         entry.cwd = str(pl["cwd"])
-                    if pl.get("model_provider") and not entry.model_provider:
-                        entry.model_provider = str(pl["model_provider"])
+                    if meta_prov and not entry.model_provider:
+                        entry.model_provider = meta_prov
                     continue
 
                 if entry.own_meta_seen:
+                    if meta_prov:
+                        entry.model_provider = meta_prov
                     continue
                 entry.own_meta_seen = True
-                entry.meta_seen = True
                 sid = meta_id or meta_sid
                 if sid:
                     entry.session_id = sid
@@ -1831,13 +2254,8 @@ class CodexCollector:
                     entry.forked_from_id = meta_sid
                 if pl.get("cwd"):
                     entry.cwd = str(pl["cwd"])
-                if pl.get("model_provider"):
-                    entry.model_provider = str(pl["model_provider"])
-                    if entry.steps:
-                        entry.steps = [
-                            (*st_r[:11], entry.model_provider) if (len(st_r) > 11 and not st_r[11]) else st_r
-                            for st_r in entry.steps
-                        ]
+                if meta_prov:
+                    entry.model_provider = meta_prov
                 if pl.get("agent_nickname"):
                     entry.agent_nickname = str(pl["agent_nickname"])
                 if pl.get("agent_path"):
@@ -1881,23 +2299,36 @@ class CodexCollector:
                     ts_str = str(obj.get("timestamp") or "")
                     ep_ev = _parse_iso_epoch(ts_str)
                     ep_ms = _parse_iso_epoch_ms(ts_str)
+                    ep_ns = _parse_iso_epoch_ns(ts_str)
                     if ep_ev <= 0:
                         ep_ev = _safe_bounded_int(int(st.st_mtime), 0, _MAX_SAFE_EPOCH) or 0
                         ep_ms = ep_ev * 1000
+                        ep_ns = ep_ev * 1_000_000_000
+                    elif ep_ns <= 0:
+                        ep_ns = ep_ms * 1_000_000
+                    cur_prov = entry.active_provider.strip()
+                    line_override_prov = ""
                     rl_raw = pl.get("rate_limits")
                     if isinstance(rl_raw, dict):
-                        rl_norm = _normalize_codex_rate_limit_record(
-                            rl_raw,
-                            ep_ev,
-                            observed_at_ms=ep_ms,
-                            line_seq=entry.line_seq,
-                            archived_file=archived_file,
-                            origin_path=path,
-                        )
-                        if rl_norm is not None:
-                            lid = rl_norm["limit_id"]
-                            if _should_replace_codex_rate_limit(entry.rate_limits.get(lid), rl_norm):
-                                entry.rate_limits[lid] = rl_norm
+                        ok_rl_p, rl_aliases = _extract_provider_aliases(rl_raw)
+                        non_oa_rl = [p for p in rl_aliases if p.lower() != "openai"]
+                        if not ok_rl_p or non_oa_rl:
+                            line_override_prov = non_oa_rl[0] if non_oa_rl else "invalid_provider"
+                        elif not (cur_prov and cur_prov.lower() != "openai"):
+                            rl_norm = _normalize_codex_rate_limit_record(
+                                rl_raw,
+                                ep_ev,
+                                observed_at_ms=ep_ms,
+                                observed_at_ns=ep_ns,
+                                line_seq=entry.line_seq,
+                                archived_file=archived_file,
+                                origin_path=path,
+                                model_provider=cur_prov,
+                            )
+                            if rl_norm is not None:
+                                lid = rl_norm["limit_id"]
+                                if _should_replace_codex_rate_limit(entry.rate_limits.get(lid), rl_norm):
+                                    entry.rate_limits[lid] = rl_norm
 
                     info = pl.get("info")
                     if not isinstance(info, dict):
@@ -1959,6 +2390,9 @@ class CodexCollector:
                         entry.context_history = entry.context_history[-30:]
 
                     model = entry.current_model or default_model or "gpt-6.2-astra"
+                    step_prov = line_override_prov or entry.active_provider.strip()
+                    if step_prov and step_prov.lower() not in entry.providers_seen:
+                        entry.providers_seen.append(step_prov.lower())
                     entry.steps.append(
                         (
                             epoch,
@@ -1972,7 +2406,7 @@ class CodexCollector:
                             entry.line_seq,
                             sig,
                             path,
-                            entry.model_provider,
+                            step_prov,
                         )
                     )
 
@@ -2045,6 +2479,8 @@ class CodexCollector:
                         agent_path=ent.agent_path,
                         cwd=ent.cwd,
                         model_provider=ent.model_provider,
+                        active_provider=ent.active_provider,
+                        providers_seen=list(ent.providers_seen),
                         current_model=ent.current_model,
                         first_prompt=ent.first_prompt,
                         meta_seen=ent.meta_seen,
@@ -2114,14 +2550,22 @@ class CodexCollector:
                 curr = parent_of[curr]
             return curr
 
-        # Track raw file-level model_provider diversity per session_id so mixed-provider duplicate session_ids never cross-contaminate
+        # Track raw file- and step-level model_provider diversity per session_id so mixed-provider duplicate or transitioned rollouts never cross-contaminate
         file_provs_by_sid: dict[str, set[str]] = defaultdict(set)
-        file_prov_by_path: dict[str, str] = {}
         for r_ent in scanned_entries:
-            fp_p = (r_ent.model_provider or "").strip()
-            file_prov_by_path[r_ent.path] = fp_p
+            ent_provs: set[str] = {p.strip().lower() for p in r_ent.providers_seen if p.strip()}
+            if r_ent.model_provider.strip():
+                ent_provs.add(r_ent.model_provider.strip().lower())
+            for st_r in r_ent.steps:
+                sp_r = str(st_r[11]).strip().lower() if len(st_r) > 11 else ""
+                ent_provs.add(sp_r)
+            for rl_r in r_ent.rate_limits.values():
+                rp_r = str(rl_r.get("model_provider") or "").strip().lower()
+                ent_provs.add(rp_r)
+            if not ent_provs:
+                ent_provs.add("")
             if r_ent.session_id:
-                file_provs_by_sid[r_ent.session_id].add(fp_p.lower())
+                file_provs_by_sid[r_ent.session_id].update(ent_provs)
 
         def _unmixed_session_provider(sid_q: str) -> str:
             """Return unambiguous explicit provider for sid_q only when its rollout files do not conflict."""
@@ -2201,16 +2645,17 @@ class CodexCollector:
                 deduped.append(st_tup)
             effective_steps_by_sid[sid] = deduped
 
-        # Merge rate_limits across ALL scanned rollouts (independent of 4096-entry LRU & strictly excluding third-party)
+        # Merge rate_limits across ALL scanned rollouts (independent of 4096-entry LRU & strictly per-observation provenance)
         merged_rate_limits: dict[str, dict[str, Any]] = {}
         for r_ent in scanned_entries:
             if not r_ent.rate_limits:
                 continue
-            prov_cls = classify_provider_provenance(r_ent.session_id, r_ent.model_provider)
-            if prov_cls == "third_party":
-                continue
-            src_rank = 2 if prov_cls == "official" else 1
             for lid, rl_rec in r_ent.rate_limits.items():
+                rl_prov = str(rl_rec.get("model_provider") or "").strip()
+                prov_cls = classify_provider_provenance(r_ent.session_id, rl_prov)
+                if prov_cls == "third_party":
+                    continue
+                src_rank = 2 if prov_cls == "official" else 1
                 cand_rl = dict(rl_rec)
                 cand_rl["archived_file"] = bool(r_ent.archived_file)
                 cand_rl["source_rank"] = src_rank
@@ -2224,6 +2669,10 @@ class CodexCollector:
             is_official_provider=is_official_cfg,
             now_sec=now_sec,
         )
+        if self.cache_path and self._rpc_cache_dirty:
+            with self._lock:
+                if self._rpc_cache_dirty:
+                    self._save_disk_cache()
         if rpc_rate_limits:
             for lid, rl_rec in rpc_rate_limits.items():
                 if _should_replace_codex_rate_limit(merged_rate_limits.get(lid), rl_rec):
@@ -2620,12 +3069,7 @@ class CodexCollector:
         for sid in entries_by_sid:
             eff_steps = effective_steps_by_sid.get(sid, [])
             for st_item in eff_steps:
-                st_origin = str(st_item[10]) if len(st_item) > 10 else ""
-                st_prov = (
-                    str(st_item[11])
-                    if len(st_item) > 11 and st_item[11]
-                    else file_prov_by_path.get(st_origin, "")
-                )
+                st_prov = str(st_item[11]).strip() if len(st_item) > 11 else ""
                 prov_cls = classify_provider_provenance(sid, st_prov)
                 if prov_cls == "official":
                     openai_steps.append(st_item)

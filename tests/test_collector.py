@@ -5019,6 +5019,521 @@ class CollectorTestCase(unittest.TestCase):
             self.assertEqual(q_rev["buckets"], [])
             self.assertEqual(q_rev["plan_type"], "pro")
 
+    def test_codex_quota_round4_replayed_transitions_rpc_and_subms_ordering(self) -> None:
+        from unittest import mock
+        from agy_dashboard.cli import render_cli_report
+        from agy_dashboard.external_collectors import CodexCollector, _normalize_codex_rate_window
+
+        now_ep = 1_798_700_000
+        reset_ep = now_ep + 300_000
+
+        def iso_us(ep: int, us: int = 0) -> str:
+            base = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            return f"{base}.{us:06d}Z"
+
+        # MEDIUM-01: Out-of-range percentages (>100), fractional/zero window_minutes, and boolean resets_at rejected
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 101.0, "window_minutes": 300}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10.0, "window_minutes": -0.5}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10.0, "window_minutes": 0}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10.0, "window_minutes": 300.5}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10.0, "window_minutes": 300, "resets_at": False}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10.0, "window_minutes": 300, "resets_at": True}))
+
+        # HIGH-01 Case A: Duplicate-session rollout with replayed relay metadata + 95% snapshot followed by own OpenAI metadata
+        with tempfile.TemporaryDirectory() as tmp_a:
+            cdx_a = os.path.join(tmp_a, "codex")
+            sess_a = os.path.join(cdx_a, "sessions", "2026", "12", "31")
+            os.makedirs(sess_a, exist_ok=True)
+            cache_a = os.path.join(tmp_a, "cache_v7_a.json")
+            sid_dup = "99999999-9999-4999-8999-999999999991"
+            anc_relay = "99999999-9999-4999-8999-999999999990"
+
+            p1 = os.path.join(sess_a, f"rollout-2026-12-31T10-00-00-{sid_dup}.jsonl")
+            with open(p1, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 300), "type": "session_meta", "payload": {"id": sid_dup, "model_provider": "openai"}}) + "\n")
+                for i in (1, 2, 3):
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": iso_us(now_ep - 250 + i * 10),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                                    },
+                                    "rate_limits": (
+                                        {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}}
+                                        if i == 3
+                                        else None
+                                    ),
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+
+            p2 = os.path.join(sess_a, f"rollout-2026-12-31T10-05-00-{sid_dup}.jsonl")
+            with open(p2, "w", encoding="utf-8") as f:
+                # Replayed relay ancestor metadata + newer 95% relay snapshot, then child's own openai metadata
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 150), "type": "session_meta", "payload": {"id": anc_relay, "model_provider": "relay_hub"}}) + "\n")
+                f.write(
+                    json.dumps(
+                        {
+                            "timestamp": iso_us(now_ep - 120),
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": None,
+                                "rate_limits": {
+                                    "limit_id": "codex",
+                                    "plan_type": "pro",
+                                    "primary": {"used_percent": 95.0, "window_minutes": 10080, "resets_at": reset_ep},
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 100), "type": "session_meta", "payload": {"id": sid_dup, "model_provider": "openai"}}) + "\n")
+                # Also append MEDIUM-01 malformed windows onto official rollout to verify 10% preservation
+                for bad_idx, bad_win in enumerate(
+                    [
+                        {"used_percent": 101.0, "window_minutes": 10080, "resets_at": reset_ep},
+                        {"used_percent": 50.0, "window_minutes": -0.5, "resets_at": reset_ep},
+                        {"used_percent": 50.0, "window_minutes": 10080, "resets_at": False},
+                    ],
+                    1,
+                ):
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": iso_us(now_ep - 50 + bad_idx),
+                                "type": "event_msg",
+                                "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "primary": bad_win}},
+                            }
+                        )
+                        + "\n"
+                    )
+
+            col_a = CodexCollector(codex_dir=cdx_a, cache_path=cache_a, enable_rpc_quota=False)
+            cold_a = col_a.collect(window="5h", now_epoch=now_ep)["quota"]
+            hot_a = col_a.collect(window="5h", now_epoch=now_ep)["quota"]
+            reload_a = CodexCollector(codex_dir=cdx_a, cache_path=cache_a, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"]
+            for q_snap in (cold_a, hot_a, reload_a):
+                self.assertEqual(q_snap["buckets"][0]["used_percent"], 10.0)
+                self.assertEqual(q_snap["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+        # HIGH-01 Case B: Provider transition (openai -> relay) within a single rollout file
+        with tempfile.TemporaryDirectory() as tmp_b:
+            cdx_b = os.path.join(tmp_b, "codex")
+            sess_b = os.path.join(cdx_b, "sessions", "2026", "12", "31")
+            os.makedirs(sess_b, exist_ok=True)
+            cache_b = os.path.join(tmp_b, "cache_v7_b.json")
+            sid_tr = "99999999-9999-4999-8999-999999999992"
+            p_tr = os.path.join(sess_b, f"rollout-2026-12-31T11-00-00-{sid_tr}.jsonl")
+            with open(p_tr, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 300), "type": "session_meta", "payload": {"id": sid_tr, "model_provider": "openai"}}) + "\n")
+                for i in (1, 2, 3):
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": iso_us(now_ep - 250 + i * 10),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                                    },
+                                    "rate_limits": (
+                                        {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}}
+                                        if i == 3
+                                        else None
+                                    ),
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                # Mid-rollout resume on third-party relay with extra tokens and 95% relay snapshot
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 100), "type": "session_meta", "payload": {"id": sid_tr, "model_provider": "relay_hub"}}) + "\n")
+                f.write(
+                    json.dumps(
+                        {
+                            "timestamp": iso_us(now_ep - 80),
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": {
+                                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 0, "output_tokens": 0},
+                                    "last_token_usage": {"input_tokens": 700, "cached_input_tokens": 0, "output_tokens": 0},
+                                },
+                                "rate_limits": {
+                                    "limit_id": "codex",
+                                    "plan_type": "pro",
+                                    "primary": {"used_percent": 95.0, "window_minutes": 10080, "resets_at": reset_ep},
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+
+            col_b = CodexCollector(codex_dir=cdx_b, cache_path=cache_b, enable_rpc_quota=False)
+            cold_b = col_b.collect(window="5h", now_epoch=now_ep)["quota"]
+            hot_b = col_b.collect(window="5h", now_epoch=now_ep)["quota"]
+            reload_b = CodexCollector(codex_dir=cdx_b, cache_path=cache_b, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"]
+            for q_snap in (cold_b, hot_b, reload_b):
+                self.assertEqual(q_snap["buckets"][0]["used_percent"], 10.0)
+                self.assertEqual(q_snap["primary_estimate"]["used"]["calls"], 3)
+                self.assertEqual(q_snap["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+        # MEDIUM-02: Invalid RPC response must preserve previously cached valid RPC quota
+        with tempfile.TemporaryDirectory() as tmp_rpc:
+            cdx_rpc = os.path.join(tmp_rpc, "codex")
+            sock_dir = os.path.join(cdx_rpc, "app-server-control")
+            os.makedirs(sock_dir, exist_ok=True)
+            with open(os.path.join(sock_dir, "app-server-control.sock"), "w", encoding="utf-8") as f:
+                f.write("")
+            col_rpc = CodexCollector(codex_dir=cdx_rpc, enable_rpc_quota=True)
+            rpc_seq = [
+                {"rateLimits": {"limitId": "codex", "planType": "pro", "primary": {"usedPercent": 10.0, "windowDurationMins": 10080, "resetsAt": reset_ep}}},
+                {"rateLimits": {"limitId": "codex", "planType": "pro", "primary": {"usedPercent": "NaN", "windowDurationMins": 10080, "resetsAt": reset_ep}}},
+                {"rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 105.0, "windowDurationMins": 10080, "resetsAt": reset_ep}}}},
+            ]
+            with mock.patch("agy_dashboard.external_collectors.read_codex_rate_limits_rpc", side_effect=rpc_seq):
+                q_r1 = col_rpc.collect(window="5h", now_epoch=now_ep, refresh_quota=True)["quota"]
+                q_r2 = col_rpc.collect(window="5h", now_epoch=now_ep + 10, refresh_quota=True)["quota"]
+                q_r3 = col_rpc.collect(window="5h", now_epoch=now_ep + 20, refresh_quota=True)["quota"]
+            for qr in (q_r1, q_r2, q_r3):
+                self.assertTrue(qr["available"])
+                self.assertEqual(qr["source"], "app_server_rpc")
+                self.assertEqual(qr["buckets"][0]["used_percent"], 10.0)
+
+        # LOW-01: Sub-millisecond (.000100Z vs .000200Z) explicit null clear & equal-key scan-order determinism
+        with tempfile.TemporaryDirectory() as tmp_subms:
+            cdx_sm = os.path.join(tmp_subms, "codex")
+            s_sm = os.path.join(cdx_sm, "sessions")
+            a_sm = os.path.join(cdx_sm, "archived_sessions")
+            os.makedirs(s_sm, exist_ok=True)
+            os.makedirs(a_sm, exist_ok=True)
+            with open(os.path.join(s_sm, "rollout-99999999-9999-4999-8999-999999999993.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 50, 50), "type": "session_meta", "payload": {"id": "99999999-9999-4999-8999-999999999993", "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 10, 100), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 60.0, "window_minutes": 10080, "resets_at": reset_ep}}}}) + "\n")
+            with open(os.path.join(a_sm, "rollout-99999999-9999-4999-8999-999999999994.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 50, 50), "type": "session_meta", "payload": {"id": "99999999-9999-4999-8999-999999999994", "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 10, 200), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": None, "secondary": None}}}) + "\n")
+            q_sm = CodexCollector(codex_dir=cdx_sm, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"]
+            self.assertFalse(q_sm["available"])
+            self.assertEqual(q_sm["buckets"], [])
+            self.assertEqual(q_sm["plan_type"], "pro")
+
+        # LOW-04: CLI Codex summary qualifies historical official quota when active provider is a relay
+        relay_cli = render_cli_report(
+            {
+                "generated_at": now_ep,
+                "window": "5h",
+                "summary": {},
+                "codex": {
+                    "available": True,
+                    "model_provider": "relay_hub",
+                    "summary": {"active_terminal_count": 1, "root_thread_count": 1, "all_calls": 5, "calls": 5},
+                    "quota": {
+                        "available": True,
+                        "is_official_provider": False,
+                        "plan_type": "pro",
+                        "buckets": [{"is_main_pool": True, "remaining_percent": 90.0, "is_stale_reset": False}],
+                    },
+                },
+            }
+        )
+        self.assertIn("90.0% left", relay_cli)
+        self.assertIn("(hist official)", relay_cli)
+
+        # Round-4b counterexamples:
+        # (a) HIGH-01 conflicting explicit `rate_limits.model_provider = "relay"` inside an `openai` session (and before late metadata)
+        with tempfile.TemporaryDirectory() as tmp_c:
+            cdx_c = os.path.join(tmp_c, "codex")
+            sess_c = os.path.join(cdx_c, "sessions", "2026", "12", "31")
+            os.makedirs(sess_c, exist_ok=True)
+            cache_c = os.path.join(tmp_c, "cache_v8_c.json")
+            sid_cf = "99999999-9999-4999-8999-999999999995"
+            p_cf = os.path.join(sess_c, f"rollout-2026-12-31T12-00-00-{sid_cf}.jsonl")
+            with open(p_cf, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 300), "type": "session_meta", "payload": {"id": sid_cf, "model_provider": "openai"}}) + "\n")
+                for i in (1, 2, 3):
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": iso_us(now_ep - 250 + i * 10),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                                    },
+                                    "rate_limits": (
+                                        {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}}
+                                        if i == 3
+                                        else None
+                                    ),
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+                # Conflicting observation-level `model_provider: "relay"` (95%) must be rejected without displacing 10%
+                f.write(
+                    json.dumps(
+                        {
+                            "timestamp": iso_us(now_ep - 100),
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": None,
+                                "rate_limits": {
+                                    "limit_id": "codex",
+                                    "model_provider": "relay",
+                                    "plan_type": "pro",
+                                    "primary": {"used_percent": 95.0, "window_minutes": 10080, "resets_at": reset_ep},
+                                },
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            col_c = CodexCollector(codex_dir=cdx_c, cache_path=cache_c, enable_rpc_quota=False)
+            for q_cf in (
+                col_c.collect(window="5h", now_epoch=now_ep)["quota"],
+                col_c.collect(window="5h", now_epoch=now_ep)["quota"],
+                CodexCollector(codex_dir=cdx_c, cache_path=cache_c, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"],
+            ):
+                self.assertEqual(q_cf["buckets"][0]["used_percent"], 10.0)
+                self.assertEqual(q_cf["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+        # (b) MEDIUM-01 & MEDIUM-02: Omitted/null duration idempotency (`{"usedPercent": 10}` -> usable 10% bucket, preserved across subsequent NaN)
+        norm_omitted = _normalize_codex_rate_window({"used_percent": 80.0})
+        self.assertIsNotNone(norm_omitted)
+        self.assertEqual(_normalize_codex_rate_window(norm_omitted), norm_omitted)
+        with tempfile.TemporaryDirectory() as tmp_rpc2:
+            cdx_rpc2 = os.path.join(tmp_rpc2, "codex")
+            os.makedirs(os.path.join(cdx_rpc2, "app-server-control"), exist_ok=True)
+            with open(os.path.join(cdx_rpc2, "app-server-control", "app-server-control.sock"), "w", encoding="utf-8") as f:
+                f.write("")
+            col_rpc2 = CodexCollector(codex_dir=cdx_rpc2, enable_rpc_quota=True)
+            with mock.patch(
+                "agy_dashboard.external_collectors.read_codex_rate_limits_rpc",
+                side_effect=[
+                    {"rateLimits": {"primary": {"usedPercent": 10.0}}},
+                    {"rateLimits": {"primary": {"usedPercent": "NaN"}}},
+                ],
+            ):
+                q_om1 = col_rpc2.collect(window="5h", now_epoch=now_ep, refresh_quota=True)["quota"]
+                q_om2 = col_rpc2.collect(window="5h", now_epoch=now_ep + 5, refresh_quota=True)["quota"]
+            self.assertTrue(q_om1["available"])
+            self.assertEqual(q_om1["buckets"][0]["used_percent"], 10.0)
+            self.assertTrue(q_om2["available"])
+            self.assertEqual(q_om2["buckets"][0]["used_percent"], 10.0)
+
+        # (c) LOW-01: True 1-nanosecond (.000100001Z vs .000100002Z) ordering on Python 3.9+ & spend_control_reached tie-breaker
+        from agy_dashboard.external_collectors import _normalize_codex_rate_limit_record, _should_replace_codex_rate_limit
+        from agy_dashboard.utils.timeutil import parse_iso_utc_ns
+
+        ts_ns1 = "2026-12-31T06:25:40.000100001Z"
+        ts_ns2 = "2026-12-31T06:25:40.000100002Z"
+        self.assertEqual(parse_iso_utc_ns(ts_ns2) - parse_iso_utc_ns(ts_ns1), 1)
+        with tempfile.TemporaryDirectory() as tmp_ns:
+            cdx_ns = os.path.join(tmp_ns, "codex")
+            s_ns = os.path.join(cdx_ns, "sessions")
+            a_ns = os.path.join(cdx_ns, "archived_sessions")
+            os.makedirs(s_ns, exist_ok=True)
+            os.makedirs(a_ns, exist_ok=True)
+            with open(os.path.join(s_ns, "rollout-99999999-9999-4999-8999-999999999996.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": ts_ns1, "type": "session_meta", "payload": {"id": "99999999-9999-4999-8999-999999999996", "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": ts_ns1, "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 60.0, "window_minutes": 10080, "resets_at": reset_ep}}}}) + "\n")
+            with open(os.path.join(a_ns, "rollout-99999999-9999-4999-8999-999999999997.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": ts_ns1, "type": "session_meta", "payload": {"id": "99999999-9999-4999-8999-999999999997", "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": ts_ns2, "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": None, "secondary": None}}}) + "\n")
+            q_ns = CodexCollector(codex_dir=cdx_ns, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"]
+            self.assertFalse(q_ns["available"])
+            self.assertEqual(q_ns["buckets"], [])
+            self.assertEqual(q_ns["plan_type"], "pro")
+
+        r_spend_false = _normalize_codex_rate_limit_record(
+            {"limit_id": "codex", "spend_control_reached": False, "primary": {"used_percent": 50.0, "window_minutes": 300, "resets_at": reset_ep}},
+            now_ep,
+            observed_at_ns=now_ep * 1_000_000_000,
+            line_seq=2,
+        )
+        r_spend_true = _normalize_codex_rate_limit_record(
+            {"limit_id": "codex", "spend_control_reached": True, "primary": {"used_percent": 50.0, "window_minutes": 300, "resets_at": reset_ep}},
+            now_ep,
+            observed_at_ns=now_ep * 1_000_000_000,
+            line_seq=2,
+        )
+        assert r_spend_false is not None and r_spend_true is not None
+        win_ab = r_spend_true if _should_replace_codex_rate_limit(r_spend_false, r_spend_true) else r_spend_false
+        win_ba = r_spend_false if _should_replace_codex_rate_limit(r_spend_true, r_spend_false) else r_spend_true
+        self.assertEqual(win_ab["spend_control_reached"], win_ba["spend_control_reached"])
+
+        # Round-5 counterexamples:
+        # (d) HIGH-01 simultaneous conflicting aliases (`model_provider: "openai"` + `modelProvider: "relay"`, and `""` + `"relay"`)
+        #     both after established OpenAI metadata AND before late OpenAI metadata
+        for late_meta in (False, True):
+            with tempfile.TemporaryDirectory() as tmp_sim:
+                cdx_sim = os.path.join(tmp_sim, "codex")
+                sess_sim = os.path.join(cdx_sim, "sessions", "2026", "12", "31")
+                os.makedirs(sess_sim, exist_ok=True)
+                cache_sim = os.path.join(tmp_sim, "cache_v9_sim.json")
+                sid_sim = "99999999-9999-4999-8999-999999999998"
+                p_sim = os.path.join(sess_sim, f"rollout-2026-12-31T13-00-00-{sid_sim}.jsonl")
+                with open(p_sim, "w", encoding="utf-8") as f:
+                    if not late_meta:
+                        f.write(json.dumps({"timestamp": iso_us(now_ep - 300), "type": "session_meta", "payload": {"id": sid_sim, "model_provider": "openai"}}) + "\n")
+                    for i in (1, 2, 3):
+                        f.write(
+                            json.dumps(
+                                {
+                                    "timestamp": iso_us(now_ep - 250 + i * 10),
+                                    "type": "event_msg",
+                                    "payload": {
+                                        "type": "token_count",
+                                        "info": {
+                                            "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                                        },
+                                        "rate_limits": (
+                                            {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}}
+                                            if i == 3
+                                            else None
+                                        ),
+                                    },
+                                }
+                            )
+                            + "\n"
+                        )
+                    for bad_rl in (
+                        {"limit_id": "codex", "model_provider": "openai", "modelProvider": "relay", "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": reset_ep}},
+                        {"limit_id": "codex", "model_provider": "", "modelProvider": "relay", "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": reset_ep}},
+                        {"limit_id": "codex", "model_provider": "openai", "provider": None, "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": reset_ep}},
+                        {"limit_id": "codex", "modelProvider": None, "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": reset_ep}},
+                        {"limit_id": "codex", "model_provider": None, "primary": {"used_percent": 95.0, "window_minutes": 300, "resets_at": reset_ep}},
+                    ):
+                        f.write(json.dumps({"timestamp": iso_us(now_ep - 100), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": bad_rl}}) + "\n")
+                    if late_meta:
+                        f.write(json.dumps({"timestamp": iso_us(now_ep - 50), "type": "session_meta", "payload": {"id": sid_sim, "model_provider": "openai"}}) + "\n")
+                col_sim = CodexCollector(codex_dir=cdx_sim, cache_path=cache_sim, enable_rpc_quota=False)
+                for q_sim in (
+                    col_sim.collect(window="5h", now_epoch=now_ep)["quota"],
+                    col_sim.collect(window="5h", now_epoch=now_ep)["quota"],
+                    CodexCollector(codex_dir=cdx_sim, cache_path=cache_sim, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"],
+                ):
+                    self.assertEqual(q_sim["buckets"][0]["used_percent"], 10.0)
+                    self.assertEqual(q_sim["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+        # (e) MEDIUM-02: Validated RPC quota persists across fresh collector reconstruction / disk reload (beating older rollout, respecting provider)
+        with tempfile.TemporaryDirectory() as tmp_rpc_disk:
+            cdx_rd = os.path.join(tmp_rpc_disk, "codex")
+            sess_rd = os.path.join(cdx_rd, "sessions", "2026", "12", "31")
+            os.makedirs(sess_rd, exist_ok=True)
+            os.makedirs(os.path.join(cdx_rd, "app-server-control"), exist_ok=True)
+            with open(os.path.join(cdx_rd, "app-server-control", "app-server-control.sock"), "w", encoding="utf-8") as f:
+                f.write("")
+            cache_rd = os.path.join(tmp_rpc_disk, "cache_v9_rpc.json")
+            sid_rd = "99999999-9999-4999-8999-999999999999"
+            with open(os.path.join(sess_rd, f"rollout-2026-12-31T14-00-00-{sid_rd}.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 200), "type": "session_meta", "payload": {"id": sid_rd, "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_us(now_ep - 180), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": reset_ep}}}}) + "\n")
+
+            col_rd1 = CodexCollector(codex_dir=cdx_rd, cache_path=cache_rd, enable_rpc_quota=True)
+            with mock.patch(
+                "agy_dashboard.external_collectors.read_codex_rate_limits_rpc",
+                side_effect=[
+                    {"rateLimits": {"primary": {"usedPercent": 10.0}}},
+                    {"rateLimits": {"primary": {"usedPercent": "NaN"}}},
+                ],
+            ):
+                q_rd_cold = col_rd1.collect(window="5h", now_epoch=now_ep, refresh_quota=True)["quota"]
+                q_rd_hot = col_rd1.collect(window="5h", now_epoch=now_ep + 5, refresh_quota=True)["quota"]
+
+            # Fresh collector reloading from disk while RPC returns malformed NaN must still display 10% (not older 20% or Unavailable)
+            col_rd2 = CodexCollector(codex_dir=cdx_rd, cache_path=cache_rd, enable_rpc_quota=True)
+            with mock.patch(
+                "agy_dashboard.external_collectors.read_codex_rate_limits_rpc",
+                return_value={"rateLimits": {"primary": {"usedPercent": "NaN"}}},
+            ):
+                q_rd_disk = col_rd2.collect(window="5h", now_epoch=now_ep + 10, refresh_quota=True)["quota"]
+
+            for q_rd in (q_rd_cold, q_rd_hot, q_rd_disk):
+                self.assertTrue(q_rd["available"])
+                self.assertEqual(q_rd["source"], "app_server_rpc")
+                self.assertEqual(q_rd["buckets"][0]["used_percent"], 10.0)
+
+            # Corrupt persisted `rpc_quota` `line_seq` ("bad" and [1]) must never raise or drop valid rollout stats on first collection
+            with open(os.path.join(sess_rd, f"rollout-2026-12-31T14-00-00-{sid_rd}.jsonl"), "a", encoding="utf-8") as f:
+                for i in (1, 2, 3):
+                    f.write(
+                        json.dumps(
+                            {
+                                "timestamp": iso_us(now_ep - 170 + i),
+                                "type": "event_msg",
+                                "payload": {
+                                    "type": "token_count",
+                                    "info": {
+                                        "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                                    },
+                                },
+                            }
+                        )
+                        + "\n"
+                    )
+            _ = CodexCollector(codex_dir=cdx_rd, cache_path=cache_rd, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)
+            for bad_lseq in ("bad", [1], False, -3, None, 1.5, 1_000_000_001, {}):
+                with open(cache_rd, "r", encoding="utf-8") as f:
+                    raw_disk = json.load(f)
+                raw_disk["rpc_quota"] = {
+                    "observed_at": now_ep,
+                    "records": {
+                        "codex": {
+                            "limit_id": "codex",
+                            "line_seq": bad_lseq,
+                            "observed_at": now_ep,
+                            "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep},
+                        }
+                    },
+                }
+                with open(cache_rd, "w", encoding="utf-8") as f:
+                    json.dump(raw_disk, f)
+                col_bad_seq = CodexCollector(codex_dir=cdx_rd, cache_path=cache_rd, enable_rpc_quota=False)
+                out_bad_seq = col_bad_seq.collect(window="5h", now_epoch=now_ep)
+                self.assertTrue(out_bad_seq["available"])
+                self.assertEqual(out_bad_seq["summary"]["calls"], 3)
+                self.assertEqual(out_bad_seq["quota"]["buckets"][0]["used_percent"], 20.0)
+
+            # Explicit null `line_seq` on cached rollout `rate_limits` record is also strictly rejected without dropping rollout stats
+            with open(cache_rd, "r", encoding="utf-8") as f:
+                raw_disk_rl = json.load(f)
+            raw_disk_rl["rpc_quota"] = {"observed_at": 0, "records": {}}
+            for f_rec in raw_disk_rl["files"].values():
+                f_rec["rate_limits"] = {
+                    "codex": {
+                        "limit_id": "codex",
+                        "line_seq": None,
+                        "observed_at": now_ep,
+                        "primary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": reset_ep},
+                    }
+                }
+            with open(cache_rd, "w", encoding="utf-8") as f:
+                json.dump(raw_disk_rl, f)
+            out_null_rl = CodexCollector(codex_dir=cdx_rd, cache_path=cache_rd, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)
+            self.assertTrue(out_null_rl["available"])
+            self.assertEqual(out_null_rl["summary"]["calls"], 3)
+            self.assertFalse(out_null_rl["quota"]["available"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ try:
 except ImportError:  # pragma: no cover - Windows compatibility guard
     fcntl = None  # type: ignore[assignment]
 import glob
+import heapq
 import itertools
 import json
 import math
@@ -41,14 +42,106 @@ from .utils import (
 )
 
 
+_MAX_SAFE_COLAB_EPOCH = 4_102_444_800
+_MAX_PARALLEL_SESSIONS = 512
+_MAX_PARALLEL_DIR_SCAN = 65536
+_MAX_PARALLEL_INDEXES_PER_SESSION = 256
+_MAX_PARALLEL_TASKS_PER_OWNER = 64
+_MAX_PARALLEL_JSON_CACHE = 557056
+_MAX_OWNER_PROGRESS_CACHE = 131072
+_MAX_PARALLEL_DIR_CACHE = 2048
+_MAX_PARALLEL_IGNORED_INOS = 65536
+_MAX_SESSION_STORES = 16384
+_MAX_BRAIN_DIRS = 16384
+_MAX_TASK_LOGS_SCAN = 65536
+_MAX_DIR_LISTING_CACHE = 262144
+_MAX_RUN_LOG_CACHE = 65536
+_PARALLEL_JSON_KEEP_KEYS = (
+    "owner",
+    "session",
+    "run_id",
+    "local_out",
+    "started_epoch",
+    "updated_epoch",
+    "interval",
+    "sync",
+    "name",
+    "tag",
+    "step",
+    "exit_code",
+    "missing_expected_files",
+)
+_MACOS_SYSTEM_ROOT_LINKS = {
+    "/var": "/private/var",
+    "/tmp": "/private/tmp",
+    "/etc": "/private/etc",
+}
+
+
+def _has_no_unsafe_symlink_components(path: Path) -> bool:
+    """Reject symlinks anywhere along `path` (leaf or intermediate), allowing only macOS top-level /var,/tmp,/etc."""
+    s = str(path or "")
+    if not s or "\x00" in s:
+        return False
+    if not path.is_absolute() or ".." in path.parts:
+        return False
+    parts = path.parts
+    for idx in range(1, len(parts)):
+        cur = Path(*parts[: idx + 1])
+        cur_s = str(cur)
+        try:
+            lst = os.lstat(cur_s)
+        except FileNotFoundError:
+            # Target leaf (or uncreated sub-tree) does not exist yet; deeper components cannot exist either.
+            return True
+        except OSError:
+            return False
+        if stat.S_ISLNK(lst.st_mode):
+            expected_real = _MACOS_SYSTEM_ROOT_LINKS.get(cur_s)
+            if not expected_real:
+                return False
+            try:
+                if os.path.realpath(cur_s) != expected_real:
+                    return False
+            except OSError:
+                return False
+        elif idx < len(parts) - 1 and not stat.S_ISDIR(lst.st_mode):
+            return False
+    return True
+
+
+def _is_safe_real_dir(path: Path) -> bool:
+    if not _has_no_unsafe_symlink_components(path):
+        return False
+    try:
+        lst = os.lstat(str(path))
+        return stat.S_ISDIR(lst.st_mode)
+    except OSError:
+        return False
+
+
 def _read_task_json(path: Path) -> tuple[dict[str, Any] | None, int]:
-    """Read a bounded <=64 KiB regular JSON object file without following leaf symlinks."""
+    """Read a bounded <=64 KiB regular JSON object file non-blockingly without following leaf symlinks."""
     fd = -1
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(str(path), flags)
+        p_str = str(path)
+        lst = os.lstat(p_str)
+        if not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0 or lst.st_size > 65536:
+            return None, 0
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        fd = os.open(p_str, flags)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 65536:
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_ino != lst.st_ino
+            or st.st_dev != lst.st_dev
+            or st.st_size <= 0
+            or st.st_size > 65536
+        ):
             return None, 0
         with os.fdopen(fd, "rb") as stream:
             fd = -1
@@ -67,30 +160,104 @@ def _read_task_json(path: Path) -> tuple[dict[str, Any] | None, int]:
                 pass
 
 
-def _coerce_nonneg_num(value: Any, default: float) -> float:
+def _slim_parallel_json(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Retain only task-schema fields in cached JSON objects so large caches use minimal memory."""
+    if payload is None:
+        return None
+    out: dict[str, Any] = {}
+    for k in _PARALLEL_JSON_KEEP_KEYS:
+        if k not in payload:
+            continue
+        val = payload[k]
+        if k == "missing_expected_files" and isinstance(val, list):
+            out[k] = [True] if val else []
+        else:
+            out[k] = val
+    return out
+
+
+def _read_task_json_cached(
+    path: Path,
+    json_cache: OrderedDict[str, tuple[tuple[int, int, int, int], dict[str, Any] | None, int]] | None = None,
+    cache_lock: threading.Lock | None = None,
+    *,
+    max_entries: int | None = None,
+) -> tuple[dict[str, Any] | None, int]:
+    """Stat-guarded cached wrapper around `_read_task_json` eliminating redundant file opens and `json.loads`."""
+    p_str = str(path)
+    try:
+        lst = os.lstat(p_str)
+    except OSError:
+        return None, 0
+    if not stat.S_ISREG(lst.st_mode) or lst.st_size <= 0 or lst.st_size > 65536:
+        return None, 0
+    if json_cache is None:
+        return _read_task_json(path)
+    sig = (int(lst.st_mtime_ns), int(lst.st_size), int(lst.st_ino), int(lst.st_dev))
+    if cache_lock is not None:
+        with cache_lock:
+            c_val = lru_get(json_cache, p_str, None)
+    else:
+        c_val = lru_get(json_cache, p_str, None)
+    if c_val is not None and c_val[0] == sig:
+        return c_val[1], c_val[2]
+    payload, mt = _read_task_json(path)
+    slimmed = _slim_parallel_json(payload)
+    eff_mt = mt if mt > 0 else int(lst.st_mtime)
+    entry_val = (sig, slimmed, eff_mt)
+    eff_cap = _MAX_PARALLEL_JSON_CACHE if max_entries is None else max_entries
+    if cache_lock is not None:
+        with cache_lock:
+            lru_set(json_cache, p_str, entry_val, eff_cap)
+    else:
+        lru_set(json_cache, p_str, entry_val, eff_cap)
+    return slimmed, eff_mt
+
+
+def _coerce_bounded_epoch(value: Any) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    if not math.isfinite(num) or num < 0.0 or num > float(_MAX_SAFE_COLAB_EPOCH):
+        return 0
+    return int(num)
+
+
+def _coerce_bounded_interval(value: Any, default: float = 60.0) -> float:
     if isinstance(value, bool) or value is None:
         return default
     try:
         num = float(value)
     except (TypeError, ValueError, OverflowError):
         return default
-    if not math.isfinite(num) or num < 0:
+    if not math.isfinite(num) or num <= 0.0:
         return default
-    return num
+    return min(21600.0, num)
 
 
-def _owner_local_progress(local_out: str, min_epoch: int = 0) -> dict[str, Any]:
+def _owner_local_progress(
+    local_out: str,
+    min_epoch: int = 0,
+    *,
+    json_cache: OrderedDict[str, tuple[tuple[int, int, int, int], dict[str, Any] | None, int]] | None = None,
+    cache_lock: threading.Lock | None = None,
+) -> dict[str, Any]:
     """Fallback owner step progress from `<local_out>/progress.json` when stdout tail rolled past JSON events."""
     clean = str(local_out or "").rstrip("/\\")
     if not clean or "\x00" in clean:
         return {}
     out = Path(clean)
-    try:
-        if not out.is_absolute() or ".." in out.parts or out.is_symlink() or not out.is_dir():
-            return {}
-    except OSError:
+    if not _is_safe_real_dir(out):
         return {}
-    payload, mtime = _read_task_json(out / "progress.json")
+    payload, mtime = _read_task_json_cached(
+        out / "progress.json",
+        json_cache=json_cache,
+        cache_lock=cache_lock,
+        max_entries=_MAX_OWNER_PROGRESS_CACHE,
+    )
     if not payload or (min_epoch > 0 and mtime < min_epoch - 30):
         return {}
     step = payload.get("step")
@@ -101,117 +268,333 @@ def _owner_local_progress(local_out: str, min_epoch: int = 0) -> dict[str, Any]:
 
 
 def _parallel_tasks(
-    state_dir: str,
+    state_dirs: str | list[str],
     now_sec: int,
     known_owners: set[tuple[str, str]] | None = None,
+    *,
+    index_cache: OrderedDict[str, tuple[tuple[int, int, int, int], dict[str, Any] | None, int]] | None = None,
+    dir_cache: OrderedDict[
+        str,
+        tuple[tuple[int, int, int, int], dict[str, int], tuple[str, ...], tuple[str, ...]],
+    ]
+    | None = None,
+    cache_lock: threading.Lock | None = None,
 ) -> dict[tuple[str, str], list[dict[str, Any]]]:
-    """Group mirrored workers by exact owner. A worker has no VM or CCU lifecycle of its own."""
-    staged: dict[tuple[str, str], list[tuple[tuple[int, str, str], dict[str, Any]]]] = {}
-    if not state_dir:
-        return {}
-    parallel_root = Path(state_dir) / "parallel"
-    try:
-        if parallel_root.is_symlink() or not parallel_root.is_dir():
-            return {}
-    except OSError:
-        return {}
-
-    if known_owners is not None:
-        if not known_owners:
-            return {}
-        candidate_sessions = sorted({sess for sess, _ in known_owners if sess and not sess.startswith(".")})
-        sess_dirs = [parallel_root / sess for sess in candidate_sessions]
+    """Group mirrored workers by exact owner across active/fallback state dirs with bounded cached scanning."""
+    if isinstance(state_dirs, str):
+        roots = [state_dirs] if state_dirs else []
     else:
-        try:
-            sess_dirs = sorted(parallel_root.iterdir())
-        except OSError:
-            return {}
+        roots = [d for d in state_dirs if d]
+    if not roots:
+        return {}
+    if known_owners is not None and not known_owners:
+        return {}
 
-    for sess_dir in sess_dirs:
-        session = sess_dir.name
-        if not session or session.startswith("."):
+    staged: dict[tuple[str, str], list[tuple[tuple[int, str, str], dict[str, Any]]]] = {}
+    seen_task_keys: set[tuple[str, str, str]] = set()
+    seen_roots: set[str] = set()
+    seen_root_ids: set[tuple[int, int]] = set()
+
+    cand_sess_entries: list[tuple[int, str, int, Path, os.stat_result]] = []
+    for sdir in roots:
+        abs_root = os.path.abspath(sdir)
+        if abs_root in seen_roots:
+            continue
+        seen_roots.add(abs_root)
+        parallel_root = Path(abs_root) / "parallel"
+        if not _is_safe_real_dir(parallel_root):
             continue
         try:
-            if sess_dir.is_symlink() or not sess_dir.is_dir():
-                continue
-            index_files = sorted(sess_dir.glob("*.json"))
+            pr_id_st = os.lstat(str(parallel_root))
         except OSError:
             continue
-        for index in index_files:
-            run_id = index.stem
-            if not run_id or run_id.startswith("."):
-                continue
-            rec, idx_mtime = _read_task_json(index)
-            if not rec:
-                continue
-            owner = rec.get("owner")
-            if not isinstance(owner, str) or not owner or owner == run_id:
-                continue
-            if rec.get("session") != session or rec.get("run_id") != run_id:
-                continue
-            if known_owners is not None and (session, owner) not in known_owners:
-                continue
-            raw_out = str(rec.get("local_out") or "").rstrip("/\\")
-            if not raw_out or "\x00" in raw_out:
-                continue
-            out = Path(raw_out)
+        pr_fid = (int(pr_id_st.st_dev), int(pr_id_st.st_ino))
+        if pr_fid in seen_root_ids:
+            continue
+        seen_root_ids.add(pr_fid)
+
+        if known_owners is not None:
+            candidate_sessions = sorted({sess for sess, _ in known_owners if sess and not sess.startswith(".")})
+            sess_dirs = [parallel_root / sess for sess in candidate_sessions]
+        else:
+            proot_str = str(parallel_root)
             try:
-                if not out.is_absolute() or out.name != run_id or ".." in out.parts or out.is_symlink():
-                    continue
+                plst = os.lstat(proot_str)
             except OSError:
                 continue
-            identity, _ = _read_task_json(out / "parallel_run.json")
-            if identity is not None and any(identity.get(k) != rec[k] for k in ("owner", "session", "run_id")):
-                continue
-            progress, progress_mtime = _read_task_json(out / "progress.json") if identity is not None else (None, 0)
-            final, final_mtime = (
-                _read_task_json(out / f"_colab_run_manifest_{session}.json") if identity is not None else (None, 0)
+            proot_sig = (
+                int(plst.st_mtime_ns),
+                int(plst.st_ctime_ns),
+                int(plst.st_size) ^ (int(getattr(plst, "st_nlink", 0)) << 32),
+                int(plst.st_ino),
             )
-            if final is not None and (
-                final.get("run_id") != run_id or final.get("session") not in (None, session)
-            ):
-                continue
-
-            started_ep = int(_coerce_nonneg_num(rec.get("started_epoch"), 0.0))
-            updated_ep = int(_coerce_nonneg_num(rec.get("updated_epoch"), 0.0))
-            base_ep = started_ep or updated_ep or idx_mtime
-            interval_sec = _coerce_nonneg_num(rec.get("interval"), 60.0)
-            stale_window = max(240, min(86400, int(4.0 * interval_sec)))
-
-            if final is not None:
-                stamp = final_mtime or updated_ep or base_ep
-                ok_exit = type(final.get("exit_code")) is int and final.get("exit_code") == 0
-                phase = "done" if (ok_exit and not final.get("missing_expected_files")) else "failed"
-            elif progress is not None:
-                stamp = progress_mtime or updated_ep or base_ep
-                phase = "stale" if (now_sec - stamp > stale_window) else "running"
+            proot_key = f"__proot__:{proot_str}"
+            p_cached = None
+            if dir_cache is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        p_cached = lru_get(dir_cache, proot_key, None)
+                else:
+                    p_cached = lru_get(dir_cache, proot_key, None)
+            if p_cached is not None and p_cached[0] == proot_sig:
+                sess_dirs = [parallel_root / nm for nm in p_cached[2]]
             else:
-                stamp = base_ep
-                phase = "stale" if (stamp > 0 and now_sec - stamp > stale_window) else "pending"
+                try:
+                    with os.scandir(proot_str) as p_it:
+                        sess_names = tuple(
+                            sorted(
+                                d.name
+                                for d in itertools.islice(p_it, _MAX_PARALLEL_DIR_SCAN)
+                                if not d.name.startswith(".")
+                            )
+                        )
+                except OSError:
+                    continue
+                if dir_cache is not None:
+                    proot_payload: tuple[tuple[int, int, int, int], dict[str, int], tuple[str, ...], tuple[str, ...]] = (
+                        proot_sig,
+                        {},
+                        sess_names,
+                        (),
+                    )
+                    if cache_lock is not None:
+                        with cache_lock:
+                            lru_set(dir_cache, proot_key, proot_payload, _MAX_PARALLEL_DIR_CACHE)
+                    else:
+                        lru_set(dir_cache, proot_key, proot_payload, _MAX_PARALLEL_DIR_CACHE)
+                sess_dirs = [parallel_root / nm for nm in sess_names]
 
-            step = progress.get("step") if isinstance(progress, dict) else None
-            raw_sync = rec.get("sync")
-            sync = raw_sync if isinstance(raw_sync, str) and raw_sync else ("local" if identity is not None else "pending")
-            name = redact_secrets(str(rec.get("name") or out.parent.name))[:96]
-            sort_key = (started_ep or base_ep, name, run_id)
-            staged.setdefault((session, owner), []).append(
-                (
-                    sort_key,
-                    {
-                        "run_id": run_id,
-                        "role": "parallel",
-                        "phase": phase,
-                        "name": name,
-                        "step": step if type(step) is int and step >= 0 else None,
-                        "sync": sync if sync in ("drive", "local", "retry", "error") else "pending",
-                        "updated_epoch": int(stamp),
-                    },
-                )
+        for sess_dir in sess_dirs:
+            session = sess_dir.name
+            if not session or session.startswith(".") or not _is_safe_real_dir(sess_dir):
+                continue
+            try:
+                dir_lst = os.lstat(str(sess_dir))
+            except OSError:
+                continue
+            cand_sess_entries.append((int(dir_lst.st_mtime_ns), session, len(cand_sess_entries), sess_dir, dir_lst))
+
+    if len(cand_sess_entries) > _MAX_PARALLEL_SESSIONS:
+        cand_sess_entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        cand_sess_entries = cand_sess_entries[:_MAX_PARALLEL_SESSIONS]
+        cand_sess_entries.sort(key=lambda item: item[2])
+
+    for _, session, _, sess_dir, dir_lst in cand_sess_entries:
+            sess_dir_str = str(sess_dir)
+
+            dir_sig = (
+                int(dir_lst.st_mtime_ns),
+                int(dir_lst.st_ctime_ns),
+                int(dir_lst.st_size),
+                int(dir_lst.st_ino),
             )
-    return {
-        key: [item for _, item in sorted(entries, key=lambda pair: pair[0])]
-        for key, entries in staged.items()
-    }
+            d_cached: (
+                tuple[tuple[int, int, int, int], dict[str, int], tuple[str, ...], tuple[str, ...]] | None
+            ) = None
+            if dir_cache is not None:
+                if cache_lock is not None:
+                    with cache_lock:
+                        d_cached = lru_get(dir_cache, sess_dir_str, None)
+                else:
+                    d_cached = lru_get(dir_cache, sess_dir_str, None)
+
+            empty_promoted = False
+            if d_cached is not None and d_cached[0] == dir_sig and d_cached[3]:
+                for enm in d_cached[3]:
+                    try:
+                        elst = os.lstat(os.path.join(sess_dir_str, enm))
+                        if stat.S_ISREG(elst.st_mode) and 0 < elst.st_size <= 65536:
+                            empty_promoted = True
+                            break
+                    except OSError:
+                        continue
+
+            entries_meta: list[tuple[int, str, str]] = []
+            if d_cached is not None and d_cached[0] == dir_sig and not empty_promoted:
+                for nm in d_cached[2]:
+                    idx_p = os.path.join(sess_dir_str, nm)
+                    entries_meta.append((0, nm, idx_p))
+            else:
+                prev_ignored_inos: dict[str, int] = dict(d_cached[1]) if d_cached is not None else {}
+                top_heap: list[tuple[int, str, str, int]] = []
+                valid_inos: dict[str, int] = {}
+                empty_watch: list[str] = []
+                try:
+                    with os.scandir(sess_dir_str) as it:
+                        for dent in itertools.islice(it, _MAX_PARALLEL_DIR_SCAN):
+                            nm = dent.name
+                            if not nm.endswith(".json") or nm.startswith(".") or ".tmp" in nm:
+                                continue
+                            try:
+                                d_ino = int(dent.inode())
+                            except OSError:
+                                d_ino = 0
+                            if d_ino and prev_ignored_inos.get(nm) == d_ino:
+                                valid_inos[nm] = d_ino
+                                continue
+                            try:
+                                lst = dent.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if not stat.S_ISREG(lst.st_mode):
+                                continue
+                            if lst.st_size <= 0:
+                                if len(empty_watch) < _MAX_PARALLEL_DIR_SCAN:
+                                    empty_watch.append(nm)
+                                continue
+                            if lst.st_size > 65536:
+                                continue
+                            eff_ino = int(lst.st_ino)
+                            valid_inos[nm] = eff_ino
+                            cand_item = (int(lst.st_mtime_ns), nm, dent.path, eff_ino)
+                            if len(top_heap) < _MAX_PARALLEL_INDEXES_PER_SESSION:
+                                heapq.heappush(top_heap, cand_item)
+                            elif (cand_item[0], cand_item[1]) > (top_heap[0][0], top_heap[0][1]):
+                                heapq.heapreplace(top_heap, cand_item)
+                except OSError:
+                    continue
+                top_sorted = sorted(top_heap, key=lambda item: (item[0], item[1]), reverse=True)
+                entries_meta = [(item[0], item[1], item[2]) for item in top_sorted]
+                top_names_set = {item[1] for item in top_sorted}
+                top_names_tuple = tuple(sorted(top_names_set))
+                new_ignored: dict[str, int] = {}
+                for v_nm, v_ino in valid_inos.items():
+                    if v_nm not in top_names_set:
+                        new_ignored[v_nm] = v_ino
+                        if len(new_ignored) >= _MAX_PARALLEL_IGNORED_INOS:
+                            break
+                if dir_cache is not None:
+                    cache_payload = (dir_sig, new_ignored, top_names_tuple, tuple(empty_watch))
+                    if cache_lock is not None:
+                        with cache_lock:
+                            lru_set(dir_cache, sess_dir_str, cache_payload, _MAX_PARALLEL_DIR_CACHE)
+                    else:
+                        lru_set(dir_cache, sess_dir_str, cache_payload, _MAX_PARALLEL_DIR_CACHE)
+
+            entries_meta.sort(key=lambda item: item[1])
+
+            for _, nm, idx_path in entries_meta:
+                try:
+                    run_id = nm[:-5]
+                    if not run_id or run_id.startswith("."):
+                        continue
+                    rec, idx_mtime = _read_task_json_cached(
+                        Path(idx_path), json_cache=index_cache, cache_lock=cache_lock
+                    )
+                    if not rec:
+                        continue
+                    owner = rec.get("owner")
+                    if not isinstance(owner, str) or not owner or owner == run_id:
+                        continue
+                    if rec.get("session") != session or rec.get("run_id") != run_id:
+                        continue
+                    if known_owners is not None and (session, owner) not in known_owners:
+                        continue
+                    dedup_k = (session, owner, run_id)
+                    if dedup_k in seen_task_keys:
+                        continue
+
+                    raw_out = str(rec.get("local_out") or "").rstrip("/\\")
+                    if not raw_out or "\x00" in raw_out:
+                        continue
+                    out = Path(raw_out)
+                    if out.name != run_id or not _has_no_unsafe_symlink_components(out):
+                        continue
+
+                    out_exists = _is_safe_real_dir(out)
+                    identity, _ = (
+                        _read_task_json_cached(
+                            out / "parallel_run.json", json_cache=index_cache, cache_lock=cache_lock
+                        )
+                        if out_exists
+                        else (None, 0)
+                    )
+                    if identity is not None and any(identity.get(k) != rec[k] for k in ("owner", "session", "run_id")):
+                        continue
+                    progress, progress_mtime = (
+                        _read_task_json_cached(
+                            out / "progress.json", json_cache=index_cache, cache_lock=cache_lock
+                        )
+                        if (out_exists and identity is not None)
+                        else (None, 0)
+                    )
+                    final, final_mtime = (
+                        _read_task_json_cached(
+                            out / f"_colab_run_manifest_{session}.json",
+                            json_cache=index_cache,
+                            cache_lock=cache_lock,
+                        )
+                        if (out_exists and identity is not None)
+                        else (None, 0)
+                    )
+                    if final is not None:
+                        if final.get("run_id") != run_id:
+                            continue
+                        if "session" in final and final.get("session") != session:
+                            continue
+
+                    started_ep = _coerce_bounded_epoch(rec.get("started_epoch"))
+                    updated_ep = _coerce_bounded_epoch(rec.get("updated_epoch"))
+                    base_ep = started_ep or updated_ep or idx_mtime
+                    interval_sec = _coerce_bounded_interval(rec.get("interval"), 60.0)
+                    stale_window = max(240, min(86400, int(4.0 * interval_sec)))
+
+                    if final is not None:
+                        stamp = final_mtime or updated_ep or base_ep
+                        raw_ec = final.get("exit_code")
+                        raw_mef = final.get("missing_expected_files")
+                        valid_zero_ec = type(raw_ec) is int and raw_ec == 0
+                        explicit_bad_ec = "exit_code" in final and not valid_zero_ec
+                        valid_empty_mef = isinstance(raw_mef, list) and len(raw_mef) == 0
+                        nonempty_mef = isinstance(raw_mef, list) and len(raw_mef) > 0
+                        if final.get("session") == session and valid_zero_ec and valid_empty_mef:
+                            phase = "done"
+                        elif explicit_bad_ec or nonempty_mef:
+                            phase = "failed"
+                        else:
+                            # Incomplete/unconfirmed completion manifest: surface warning while VM lives, `lost` once released.
+                            phase = "stale"
+                    elif progress is not None:
+                        stamp = progress_mtime or updated_ep or base_ep
+                        phase = "stale" if (now_sec - stamp > stale_window) else "running"
+                    else:
+                        stamp = base_ep
+                        phase = "stale" if (stamp > 0 and now_sec - stamp > stale_window) else "pending"
+
+                    step = progress.get("step") if isinstance(progress, dict) else None
+                    raw_sync = rec.get("sync")
+                    sync = (
+                        raw_sync
+                        if isinstance(raw_sync, str) and raw_sync
+                        else ("local" if identity is not None else "pending")
+                    )
+                    name = redact_secrets(str(rec.get("name") or out.parent.name))[:96]
+                    sort_key = (started_ep or base_ep, name, run_id)
+                    seen_task_keys.add(dedup_k)
+                    staged.setdefault((session, owner), []).append(
+                        (
+                            sort_key,
+                            {
+                                "run_id": run_id,
+                                "role": "parallel",
+                                "phase": phase,
+                                "name": name,
+                                "step": step if type(step) is int and step >= 0 else None,
+                                "sync": sync if sync in ("drive", "local", "retry", "error") else "pending",
+                                "updated_epoch": int(stamp),
+                            },
+                        )
+                    )
+                except Exception:
+                    continue
+
+    out_groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for key, entries in staged.items():
+        ordered = [item for _, item in sorted(entries, key=lambda pair: pair[0])]
+        if len(ordered) > _MAX_PARALLEL_TASKS_PER_OWNER:
+            ordered = ordered[-_MAX_PARALLEL_TASKS_PER_OWNER:]
+        out_groups[key] = ordered
+    return out_groups
 
 
 def extract_region_from_url(url: str) -> str:
@@ -414,14 +797,31 @@ class ColabMonitor:
         )
         self._lock = threading.Lock()
         self._history_cache: OrderedDict[str, tuple[int, int, int, int, list[dict[str, Any]], dict[str, Any] | None]] = OrderedDict()
-        self._store_cache: OrderedDict[tuple[str, str], tuple[int, int, list[dict[str, Any]]]] = OrderedDict()
-        self._tasklog_cache: OrderedDict[str, tuple[int, int, dict[str, Any] | None]] = OrderedDict()
+        self._store_cache: OrderedDict[tuple[int, int], tuple[int, int, list[dict[str, Any]]]] = OrderedDict()
+        self._tasklog_cache: OrderedDict[str, tuple[int, int, int, dict[str, Any] | None]] = OrderedDict()
         self._taskdir_cache: OrderedDict[
-            str, tuple[int, int, int, list[tuple[str, dict[str, Any]]]]
+            str, tuple[int, int, int, int, list[tuple[str, dict[str, Any]]]]
         ] = OrderedDict()
-        self._colab_run_cache: OrderedDict[str, tuple[int, int, dict[str, Any] | None]] = OrderedDict()
+        self._colab_run_cache: OrderedDict[str, tuple[int, int, int, dict[str, Any] | None]] = OrderedDict()
         self._colab_run_history_cache: OrderedDict[str, tuple[int, int, int, int, int, dict[tuple[Any, ...], dict[str, Any]]]] = OrderedDict()
-        self._run_log_cache: OrderedDict[str, tuple[int, int, list[str]]] = OrderedDict()
+        self._parallel_index_cache: OrderedDict[
+            str, tuple[tuple[int, int, int, int], dict[str, Any] | None, int]
+        ] = OrderedDict()
+        self._owner_progress_cache: OrderedDict[
+            str, tuple[tuple[int, int, int, int], dict[str, Any] | None, int]
+        ] = OrderedDict()
+        self._parallel_dir_cache: OrderedDict[
+            str, tuple[tuple[int, int, int, int], dict[str, int], tuple[str, ...], tuple[str, ...]]
+        ] = OrderedDict()
+        self._dir_listing_cache: OrderedDict[
+            tuple[str, str], tuple[tuple[int, int, int, int], tuple[str, ...]]
+        ] = OrderedDict()
+        self._run_log_cache: OrderedDict[
+            str, tuple[tuple[int, int, int, int], list[str], bool, frozenset[str]]
+        ] = OrderedDict()
+        self._run_log_hints_cache: OrderedDict[
+            tuple[str, tuple[int, int, int, int], tuple[str, str]], dict[str, Any]
+        ] = OrderedDict()
         self._last_snapshot: dict[str, Any] | None = None
         self._ps_cache_at: float = 0.0
         self._ps_cached: dict[str, Any] = {
@@ -621,43 +1021,48 @@ class ColabMonitor:
 
     def _load_local_session_stores(self, extra_configs: list[str]) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
         """Load `~/.config/colab-cli/sessions.json` plus any custom `--config` files across AGY brains."""
-        store_files: list[tuple[str, str]] = [
-            (os.path.join(self.colab_dir, "sessions.json"), ""),
-        ]
-        for cp in extra_configs:
-            m_b = re.search(r"/brain/([0-9a-fA-F-]{8,})/", cp)
-            store_files.append((cp, m_b.group(1) if m_b else ""))
-
-        # Also scan `<cli_dir>/brain/*/scratch/*.json` for custom `--config` files
-        brain_glob = os.path.join(self.cli_dir, "brain", "*", "scratch", "*.json")
-        for p in glob.glob(brain_glob):
-            bn = os.path.basename(p).lower()
-            if "colab" in bn or "session" in bn:
-                m_b = re.search(r"/brain/([0-9a-fA-F-]{8,})/", p)
-                store_files.append((p, m_b.group(1) if m_b else ""))
-
         by_endpoint: dict[str, dict[str, Any]] = {}
         by_name: dict[str, dict[str, Any]] = {}
         seen_paths: set[str] = set()
+        seen_file_ids: dict[tuple[int, int], list[dict[str, Any]]] = {}
+        pending_cid_file_ids: set[tuple[int, int]] = set()
+        max_stores = _MAX_SESSION_STORES
 
-        for path, brain_cid in store_files:
-            abspath = os.path.abspath(path)
+        def _is_complete() -> bool:
+            return len(seen_file_ids) >= max_stores and not pending_cid_file_ids
+
+        def _ingest_store_candidate(raw_path: str, brain_cid: str) -> bool:
+            if _is_complete():
+                return True
+            if len(seen_file_ids) >= max_stores and not brain_cid:
+                return False
+            abspath = os.path.abspath(raw_path)
             if abspath in seen_paths:
-                continue
+                return _is_complete()
             try:
                 st = os.stat(abspath)
             except OSError:
-                continue
-            if not os.path.isfile(abspath):
-                continue
+                return False
+            if not stat.S_ISREG(st.st_mode):
+                return False
             seen_paths.add(abspath)
-            cache_key = (abspath, brain_cid)
+            file_id = (int(st.st_dev), int(st.st_ino))
+            prev_emitted = seen_file_ids.get(file_id)
+            if prev_emitted is not None:
+                if brain_cid:
+                    for em_r in prev_emitted:
+                        if not em_r.get("brain_cid"):
+                            em_r["brain_cid"] = brain_cid
+                    pending_cid_file_ids.discard(file_id)
+                return _is_complete()
+            if len(seen_file_ids) >= max_stores:
+                return False
             with self._lock:
-                cached = lru_get(self._store_cache, cache_key, None)
+                cached = lru_get(self._store_cache, file_id, None)
             if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                recs = cached[2]
+                base_recs = cached[2]
             else:
-                recs = []
+                base_recs = []
                 try:
                     with open(abspath, "r", encoding="utf-8", errors="replace") as f:
                         raw = json.load(f)
@@ -667,7 +1072,7 @@ class ColabMonitor:
                     for k, val in raw.items():
                         if not isinstance(val, dict) or "endpoint" not in val:
                             continue
-                        recs.append(
+                        base_recs.append(
                             {
                                 "name": val.get("name") or k,
                                 "endpoint": val.get("endpoint") or "",
@@ -678,16 +1083,49 @@ class ColabMonitor:
                                 "kernel_id": val.get("kernel_id"),
                                 "running": val.get("running"),
                                 "last_execution": val.get("last_execution"),
-                                "config_path": abspath,
-                                "brain_cid": brain_cid,
                             }
                         )
                 with self._lock:
-                    lru_set(self._store_cache, cache_key, (st.st_mtime_ns, st.st_size, recs), 128)
-            for rec in recs:
+                    lru_set(
+                        self._store_cache,
+                        file_id,
+                        (st.st_mtime_ns, st.st_size, base_recs),
+                        max_stores,
+                    )
+            emitted_recs: list[dict[str, Any]] = []
+            for base_r in base_recs:
+                rec = {**base_r, "config_path": abspath, "brain_cid": brain_cid}
+                emitted_recs.append(rec)
                 if rec["endpoint"]:
                     by_endpoint[rec["endpoint"]] = rec
                 by_name[rec["name"]] = rec
+            seen_file_ids[file_id] = emitted_recs
+            if not brain_cid and emitted_recs:
+                pending_cid_file_ids.add(file_id)
+            return _is_complete()
+
+        if _ingest_store_candidate(os.path.join(self.colab_dir, "sessions.json"), ""):
+            return by_endpoint, by_name
+        for cp in extra_configs:
+            m_b = re.search(r"/brain/([0-9a-fA-F-]{8,})/", cp)
+            if _ingest_store_candidate(cp, m_b.group(1) if m_b else ""):
+                return by_endpoint, by_name
+
+        # Also scan `<cli_dir>/brain/*/scratch/*.json` for custom `--config` files (directory-stat cached)
+        brain_root = os.path.join(self.cli_dir, "brain")
+        if os.path.isdir(brain_root):
+            for bdir in self._list_dir_entries_cached(brain_root, dirs_only=True):
+                if _is_complete():
+                    break
+                scratch_d = os.path.join(bdir, "scratch")
+                if not os.path.isdir(scratch_d):
+                    continue
+                for p in self._list_dir_entries_cached(
+                    scratch_d, suffix=".json", name_tokens=("colab", "session")
+                ):
+                    m_b = re.search(r"/brain/([0-9a-fA-F-]{8,})/", p)
+                    if _ingest_store_candidate(p, m_b.group(1) if m_b else ""):
+                        break
 
         return by_endpoint, by_name
 
@@ -708,14 +1146,14 @@ class ColabMonitor:
             return []
 
         all_spans: list[dict[str, Any]] = []
-        for p in glob.glob(os.path.join(hist_dir, "*.jsonl")):
+        for p in self._list_dir_entries_cached(hist_dir, suffix=".jsonl"):
             try:
                 st = os.stat(p)
             except OSError:
                 continue
             with self._lock:
                 cached = lru_get(self._history_cache, p, None)
-            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == st.st_ino:
                 all_spans.extend(cached[4])
                 if cached[5] is not None:
                     all_spans.append(self._copy_history_span(cached[5]))
@@ -856,7 +1294,12 @@ class ColabMonitor:
                     offset += len(complete_bytes)
 
             with self._lock:
-                lru_set(self._history_cache, p, (st.st_mtime_ns, st.st_size, st.st_ino, offset, spans, curr), 512)
+                lru_set(
+                    self._history_cache,
+                    p,
+                    (st.st_mtime_ns, st.st_size, st.st_ino, offset, spans, curr),
+                    _MAX_PARALLEL_DIR_SCAN,
+                )
             all_spans.extend(spans)
             if curr is not None:
                 all_spans.append(self._copy_history_span(curr))
@@ -1127,48 +1570,153 @@ class ColabMonitor:
             **gpu_info,
         }
 
+    def _list_dir_entries_cached(
+        self,
+        dir_path: str,
+        *,
+        suffix: str = "",
+        dirs_only: bool = False,
+        name_tokens: tuple[str, ...] = (),
+        exclude_substrings: tuple[str, ...] = (),
+    ) -> tuple[str, ...]:
+        """Stat-guarded directory entry listing filtering eligible entries before caching so unrelated files cannot truncate discovery."""
+        abs_dir = os.path.abspath(dir_path)
+        try:
+            st = os.lstat(abs_dir)
+        except OSError:
+            return ()
+        if not stat.S_ISDIR(st.st_mode):
+            return ()
+        dsig = (
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+            int(st.st_size) ^ (int(getattr(st, "st_nlink", 0)) << 32),
+            int(st.st_ino),
+        )
+        ckey = (
+            abs_dir,
+            f"{'d' if dirs_only else 'f'}:{suffix}:{','.join(name_tokens)}:{','.join(exclude_substrings)}",
+        )
+        with self._lock:
+            cached = lru_get(self._dir_listing_cache, ckey, None)
+        if cached is not None and cached[0] == dsig:
+            return cached[1]
+        matched: list[str] = []
+        try:
+            with os.scandir(abs_dir) as it:
+                for dent in it:
+                    nm = dent.name
+                    if nm.startswith("."):
+                        continue
+                    if suffix and not nm.endswith(suffix):
+                        continue
+                    if exclude_substrings and any(ex in nm for ex in exclude_substrings):
+                        continue
+                    if name_tokens:
+                        nm_low = nm.lower()
+                        if not any(tok in nm_low for tok in name_tokens):
+                            continue
+                    if dirs_only:
+                        try:
+                            if not dent.is_dir(follow_symlinks=False):
+                                continue
+                        except OSError:
+                            continue
+                    matched.append(dent.path)
+        except OSError:
+            return ()
+        matched.sort()
+        res = tuple(matched)
+        with self._lock:
+            lru_set(self._dir_listing_cache, ckey, (dsig, res), _MAX_DIR_LISTING_CACHE)
+        return res
+
+    def _candidate_colab_run_state_dirs(self, extra_dirs: list[str] | None = None) -> list[str]:
+        cand_dirs: list[str] = []
+        seen: set[str] = set()
+        seen_dir_ids: set[tuple[int, int]] = set()
+        raw_list = [
+            self.colab_run_state_dir,
+            "/tmp/colab-run-state" if self._allow_tmp_colab_run else "",
+            *(extra_dirs or []),
+        ]
+        for d in raw_list:
+            if not d:
+                continue
+            abs_d = os.path.abspath(d)
+            if abs_d in seen:
+                continue
+            try:
+                dst = os.stat(abs_d)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(dst.st_mode):
+                continue
+            seen.add(abs_d)
+            did = (int(dst.st_dev), int(dst.st_ino))
+            if did in seen_dir_ids:
+                continue
+            seen_dir_ids.add(did)
+            cand_dirs.append(d)
+        return cand_dirs
+
     def _scan_colab_run_states(self, now_sec: int) -> dict[str, dict[str, Any]]:
         """Read `~/.local/state/colab-run/*.json` (and `/tmp/colab-run-state` fallback) for lifecycle telemetry."""
         out: dict[str, dict[str, Any]] = {}
-        cand_dirs: list[str] = []
-        if self.colab_run_state_dir and os.path.isdir(self.colab_run_state_dir):
-            cand_dirs.append(self.colab_run_state_dir)
-        if self._allow_tmp_colab_run and os.path.isdir("/tmp/colab-run-state"):
-            cand_dirs.append("/tmp/colab-run-state")
+        cand_dirs = self._candidate_colab_run_state_dirs()
         if not cand_dirs:
             return out
 
         cand_files: list[str] = []
         for cdir in cand_dirs:
-            cand_files.extend(sorted(glob.glob(os.path.join(cdir, "*.json"))))
+            cand_files.extend(self._list_dir_entries_cached(cdir, suffix=".json", exclude_substrings=(".tmp",)))
 
+        seen_state_paths: set[str] = set()
+        seen_state_file_ids: set[tuple[int, int]] = set()
         for path in cand_files:
+            if len(seen_state_file_ids) >= _MAX_PARALLEL_DIR_SCAN:
+                break
             if ".tmp" in os.path.basename(path):
                 continue
+            abspath = os.path.abspath(path)
+            if abspath in seen_state_paths:
+                continue
             try:
-                st = os.stat(path)
+                st = os.stat(abspath)
             except OSError:
                 continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            seen_state_paths.add(abspath)
+            sfid = (int(st.st_dev), int(st.st_ino))
+            if sfid in seen_state_file_ids:
+                continue
+            seen_state_file_ids.add(sfid)
             with self._lock:
-                cached = lru_get(self._colab_run_cache, path, None)
-            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                rec = cached[2]
+                cached = lru_get(self._colab_run_cache, abspath, None)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == st.st_ino:
+                rec = cached[3]
             else:
                 rec = None
                 try:
-                    with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    with open(abspath, "r", encoding="utf-8", errors="replace") as f:
                         raw = json.load(f)
                     rec = self._normalize_colab_run_record(
                         raw,
-                        default_session=os.path.basename(path)[:-5],
-                        source_dir=os.path.dirname(path),
+                        default_session=os.path.basename(abspath)[:-5],
+                        source_dir=os.path.dirname(abspath),
                         fallback_mtime=int(st.st_mtime),
                         is_latest_for_session=True,
                     )
                 except Exception:
                     rec = None
                 with self._lock:
-                    lru_set(self._colab_run_cache, path, (st.st_mtime_ns, st.st_size, rec), 512)
+                    lru_set(
+                        self._colab_run_cache,
+                        abspath,
+                        (st.st_mtime_ns, st.st_size, int(st.st_ino), rec),
+                        _MAX_PARALLEL_DIR_SCAN,
+                    )
             if rec and rec.get("session") and rec["session"] not in out:
                 out[rec["session"]] = rec
         return out
@@ -1199,7 +1747,7 @@ class ColabMonitor:
                 continue
             with self._lock:
                 cached = lru_get(self._colab_run_history_cache, path, None)
-            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == st.st_ino:
                 recs = list(cached[5].values())
             else:
                 if cached and cached[2] == st.st_ino and st.st_size >= cached[3]:
@@ -1361,29 +1909,29 @@ class ColabMonitor:
         pdir = os.path.join(self.cli_dir, "presence")
         if fcntl is None or not os.path.isdir(pdir):
             return active
-        try:
-            with os.scandir(pdir) as it:
-                for ent in it:
-                    name = ent.name
-                    if not name.endswith(".lock") or not ent.is_file(follow_symlinks=False):
-                        continue
-                    fd = -1
+        for lock_path in self._list_dir_entries_cached(pdir, suffix=".lock"):
+            name = os.path.basename(lock_path)
+            try:
+                lst = os.lstat(lock_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(lst.st_mode):
+                continue
+            fd = -1
+            try:
+                fd = os.open(lock_path, os.O_RDONLY)
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except BlockingIOError:
+                active.add(name[:-5])
+            except OSError:
+                pass
+            finally:
+                if fd >= 0:
                     try:
-                        fd = os.open(ent.path, os.O_RDONLY)
-                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                        fcntl.flock(fd, fcntl.LOCK_UN)
-                    except BlockingIOError:
-                        active.add(name[:-5])
+                        os.close(fd)
                     except OSError:
                         pass
-                    finally:
-                        if fd >= 0:
-                            try:
-                                os.close(fd)
-                            except OSError:
-                                pass
-        except OSError:
-            pass
         return active
 
     def _scan_task_log_heartbeats(self, now_sec: int) -> dict[str, dict[str, Any]]:
@@ -1405,24 +1953,21 @@ class ColabMonitor:
 
         eff_active = active_cids if active_cids is not None else self._scan_presence_lock_cids()
         recent_cutoff_sec = 43200  # 12h (> 8h heartbeat window) keeps stale historical dirs out of stat loops
+        logs_scanned = 0
+        task_dirs_seen = 0
 
-        try:
-            brain_entries = list(os.scandir(brain_root))
-        except OSError:
-            return by_session, events_by_session
-
-        for bentry in brain_entries:
-            try:
-                if not bentry.is_dir(follow_symlinks=False):
-                    continue
-            except OSError:
-                continue
-            cid_name = bentry.name
-            tasks_dir = os.path.join(bentry.path, ".system_generated", "tasks")
+        for bdir_path in self._list_dir_entries_cached(brain_root, dirs_only=True):
+            if task_dirs_seen >= _MAX_BRAIN_DIRS:
+                break
+            cid_name = os.path.basename(bdir_path)
+            tasks_dir = os.path.join(bdir_path, ".system_generated", "tasks")
             try:
                 dir_st = os.stat(tasks_dir)
             except OSError:
                 continue
+            if not stat.S_ISDIR(dir_st.st_mode):
+                continue
+            task_dirs_seen += 1
 
             with self._lock:
                 cached_dir = lru_get(self._taskdir_cache, tasks_dir, None)
@@ -1431,41 +1976,46 @@ class ColabMonitor:
                 cached_dir is not None
                 and cached_dir[0] == dir_st.st_mtime_ns
                 and cached_dir[1] == dir_st.st_size
+                and cached_dir[2] == dir_st.st_ino
                 and cid_name not in eff_active
-                and (now_sec - cached_dir[2]) > recent_cutoff_sec
+                and (now_sec - cached_dir[3]) > recent_cutoff_sec
             ):
-                for sname, ev_obj in cached_dir[3]:
+                for sname, ev_obj in cached_dir[4]:
                     events_by_session.setdefault(sname, []).append(ev_obj)
                 continue
 
             dir_events: list[tuple[str, dict[str, Any]]] = []
             max_file_mtime = 0
-            try:
-                log_entries = list(os.scandir(tasks_dir))
-            except OSError:
-                continue
+            log_paths = self._list_dir_entries_cached(tasks_dir, suffix=".log")
 
-            for fentry in log_entries:
-                if not fentry.name.endswith(".log"):
-                    continue
+            for path in log_paths:
+                if logs_scanned >= _MAX_TASK_LOGS_SCAN:
+                    break
                 try:
-                    st = fentry.stat(follow_symlinks=False)
+                    st = os.lstat(path)
                 except OSError:
                     continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                logs_scanned += 1
 
                 mtime_ep = int(st.st_mtime)
                 if mtime_ep > max_file_mtime:
                     max_file_mtime = mtime_ep
-                path = fentry.path
                 birthtime = int(getattr(st, "st_birthtime", 0) or 0)
                 with self._lock:
                     cached = lru_get(self._tasklog_cache, path, None)
-                if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-                    info = cached[2]
+                if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size and cached[2] == st.st_ino:
+                    info = cached[3]
                 else:
                     info = self._parse_single_task_log(path, st.st_size, mtime_ep, birthtime)
                     with self._lock:
-                        lru_set(self._tasklog_cache, path, (st.st_mtime_ns, st.st_size, info), 4096)
+                        lru_set(
+                            self._tasklog_cache,
+                            path,
+                            (st.st_mtime_ns, st.st_size, int(st.st_ino), info),
+                            _MAX_TASK_LOGS_SCAN,
+                        )
 
                 if not info or info.get("is_readonly_probe"):
                     continue
@@ -1521,8 +2071,8 @@ class ColabMonitor:
                 lru_set(
                     self._taskdir_cache,
                     tasks_dir,
-                    (dir_st.st_mtime_ns, dir_st.st_size, max_file_mtime, dir_events),
-                    4096,
+                    (dir_st.st_mtime_ns, dir_st.st_size, int(dir_st.st_ino), max_file_mtime, dir_events),
+                    _MAX_BRAIN_DIRS,
                 )
 
         return by_session, events_by_session
@@ -1730,19 +2280,25 @@ class ColabMonitor:
         min_epoch: int = 0,
         run_id: str = "",
     ) -> dict[str, Any]:
-        """Tail-read `colab_run_<session>.log` (16 KiB) with `(mtime_ns, size)` caching for live/postmortem hints."""
-        if not log_path or not os.path.isfile(log_path):
+        """Tail-read `colab_run_<session>.log` (16 KiB) with `(mtime_ns, size, ino, dev)` and canonical `run_id` hint caching."""
+        if not log_path:
             return {}
         try:
             st = os.stat(log_path)
         except OSError:
             return {}
+        if not stat.S_ISREG(st.st_mode):
+            return {}
         if min_epoch > 0 and int(st.st_mtime) < min_epoch - 30:
             return {}
+        file_sig = (int(st.st_mtime_ns), int(st.st_size), int(st.st_ino), int(st.st_dev))
+        eff_rid = str(run_id or "")
         with self._lock:
             cached = lru_get(self._run_log_cache, log_path, None)
-        if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
-            tail_lines = cached[2]
+        if cached is not None and cached[0] == file_sig:
+            tail_lines = cached[1]
+            saw_hdr = cached[2]
+            hdr_rids = cached[3]
         else:
             try:
                 with open(log_path, "rb") as f:
@@ -1752,13 +2308,57 @@ class ColabMonitor:
                 tail_lines = tail.splitlines()
             except OSError:
                 tail_lines = []
+            found_rids: set[str] = set()
+            for raw_ln in tail_lines:
+                st_ln = raw_ln.strip()
+                if self._CR_HDR_RE.match(st_ln):
+                    m_rid = self._CR_HDR_RUN_ID_RE.search(st_ln)
+                    if m_rid:
+                        found_rids.add(m_rid.group(1))
+            saw_hdr = bool(found_rids)
+            hdr_rids = frozenset(found_rids)
             with self._lock:
-                lru_set(self._run_log_cache, log_path, (st.st_mtime_ns, st.st_size, tail_lines), 512)
+                lru_set(
+                    self._run_log_cache,
+                    log_path,
+                    (file_sig, tail_lines, saw_hdr, hdr_rids),
+                    _MAX_RUN_LOG_CACHE,
+                )
+
         if not tail_lines:
             return {}
-        hints = self._extract_colab_run_log_hints(tail_lines, target_run_id=run_id)
-        hints["mtime"] = int(st.st_mtime)
-        return hints
+
+        if not eff_rid:
+            canon_rid = ("empty", "")
+        elif not saw_hdr:
+            canon_rid = ("all_nonempty", "")
+        elif eff_rid in hdr_rids:
+            canon_rid = ("matched", eff_rid)
+        else:
+            canon_rid = ("unmatched", "")
+
+        hint_key = (log_path, file_sig, canon_rid)
+        with self._lock:
+            cached_hints = lru_get(self._run_log_hints_cache, hint_key, None)
+
+        if cached_hints is not None:
+            out_copy = dict(cached_hints)
+            if isinstance(out_copy.get("training_progress"), dict):
+                out_copy["training_progress"] = dict(out_copy["training_progress"])
+            if isinstance(out_copy.get("last_cr_stage"), dict):
+                out_copy["last_cr_stage"] = dict(out_copy["last_cr_stage"])
+            if isinstance(out_copy.get("log_tail"), list):
+                out_copy["log_tail"] = list(out_copy["log_tail"])
+            out_copy["mtime"] = int(st.st_mtime)
+            return out_copy
+
+        hints = self._extract_colab_run_log_hints(tail_lines, target_run_id=eff_rid)
+        stored_hints = dict(hints)
+        with self._lock:
+            lru_set(self._run_log_hints_cache, hint_key, stored_hints, _MAX_RUN_LOG_CACHE)
+        out_fresh = dict(hints)
+        out_fresh["mtime"] = int(st.st_mtime)
+        return out_fresh
 
     def _parse_single_task_log(
         self, path: str, size: int, mtime: int, birthtime: int = 0
@@ -1836,31 +2436,42 @@ class ColabMonitor:
             or "[COLAB-RUN-INIT]" in combined
             or "colab new" in combined
         )
+        is_parallel_worker = bool(
+            not created_session
+            and ("] Parallel run: " in combined or "] Parallel VM pid: " in combined)
+        )
         is_runner = bool(
-            any(
-                k in combined
-                for k in (
-                    "[colab-run:",
-                    "[COLAB-RUN-",
-                    "Creating session ",
-                    "Reusing active warm session ",
-                    "Refreshing code bundle",
-                    "Mounting Google Drive",
-                    "[GPU-Grab]",
-                    "[CCS-COLAB]",
-                    "[CCS +",
-                    "[heartbeat +",
-                    "GPU=",
-                    "colab-run ",
+            not is_parallel_worker
+            and (
+                any(
+                    k in combined
+                    for k in (
+                        "[colab-run:",
+                        "[COLAB-RUN-",
+                        "Creating session ",
+                        "Reusing active warm session ",
+                        "Refreshing code bundle",
+                        "Mounting Google Drive",
+                        "[GPU-Grab]",
+                        "[CCS-COLAB]",
+                        "[CCS +",
+                        "[heartbeat +",
+                        "GPU=",
+                        "colab-run ",
+                    )
                 )
+                or self._EXEC_CMD_RE.search(combined)
             )
-            or self._EXEC_CMD_RE.search(combined)
         )
         is_sync_only = bool(
-            not is_runner and ("[sync]" in combined or "sync_colab" in combined)
+            not is_runner
+            and not is_parallel_worker
+            and ("[sync]" in combined or "sync_colab" in combined)
         )
         is_ownership_signal = bool(
-            not is_readonly_probe and (is_runner or created_session or is_sync_only)
+            not is_readonly_probe
+            and not is_parallel_worker
+            and (is_runner or created_session or is_sync_only)
         )
         start_ep = self._parse_log_start_epoch(head, mtime, birthtime)
 
@@ -3551,7 +4162,7 @@ class ColabMonitor:
                     reaper_list
                     or (
                         cr_ep_ok
-                        and cr_phase == "FAILED_HELD_WARM"
+                        and cr_phase in ("FAILED_HELD_WARM", "SUCCEEDED_HELD_WARM")
                         and not cr_rec.get("vm_released")
                         and cr_upd_age <= 720
                     )
@@ -3632,11 +4243,14 @@ class ColabMonitor:
 
             stage = (hb or {}).get("stage") or ""
             if is_warm_hold and not (hb and now_sec - hb["mtime"] <= 60 and hb.get("stage")):
-                stage = (
-                    f"FAILED_HELD_WARM: {warm_hold_err}"
-                    if warm_hold_err
-                    else "FAILED_HELD_WARM (10m 暖保留 · 空闲将自动释放)"
-                )
+                if cr_ep_ok and cr_phase == "SUCCEEDED_HELD_WARM":
+                    stage = "SUCCEEDED_HELD_WARM (--keep-warm 暖保留)"
+                else:
+                    stage = (
+                        f"FAILED_HELD_WARM: {warm_hold_err}"
+                        if warm_hold_err
+                        else "FAILED_HELD_WARM (10m 暖保留 · 空闲将自动释放)"
+                    )
             elif is_bootstrapping and not (hb and now_sec - hb["mtime"] <= 60 and hb.get("stage")):
                 stage = f"colab-run: {cr_phase or 'BOOTSTRAPPING'} (上传/初始化远程环境…)"
             if not stage and cr_ep_ok and cr_rec and cr_rec.get("stage"):
@@ -4191,8 +4805,17 @@ class ColabMonitor:
             for r in all_cr_records
             if r.get("session") and r.get("run_id")
         }
-        parallel = _parallel_tasks(self.colab_run_state_dir, now_sec, known_owners=known_owners)
+        extra_state_dirs = [str(r.get("source_dir") or "") for r in all_cr_records if r.get("source_dir")]
+        parallel = _parallel_tasks(
+            self._candidate_colab_run_state_dirs(extra_state_dirs),
+            now_sec,
+            known_owners=known_owners,
+            index_cache=self._parallel_index_cache,
+            dir_cache=self._parallel_dir_cache,
+            cache_lock=self._lock,
+        )
 
+        runner_logs_inspected = 0
         for cr_rec in all_cr_records:
             sname = cr_rec["session"]
             run_id = str(cr_rec.get("run_id") or "")
@@ -4204,7 +4827,7 @@ class ColabMonitor:
                 if cr_ep:
                     matched_vm = vm_by_ep.get(cr_ep)
                 elif cr_phase in ("INITIALIZING", "GRABBING_GPU", "BOOTSTRAPPING", "RUNNING") or (
-                    cr_phase == "FAILED_HELD_WARM" and not cr_rec.get("vm_released")
+                    cr_phase in ("FAILED_HELD_WARM", "SUCCEEDED_HELD_WARM") and not cr_rec.get("vm_released")
                 ):
                     matched_vm = vm_by_name.get(sname)
 
@@ -4228,7 +4851,8 @@ class ColabMonitor:
                     hb_for_run = hb_cand
 
             runner_hints: dict[str, Any] = {}
-            if cr_rec.get("log_file") and (is_latest or run_id):
+            if cr_rec.get("log_file") and (is_latest or run_id) and runner_logs_inspected < _MAX_RUN_LOG_CACHE:
+                runner_logs_inspected += 1
                 runner_hints = self._inspect_runner_log_file(
                     cr_rec["log_file"],
                     min_epoch=cr_st or cr_upd,
@@ -4323,7 +4947,10 @@ class ColabMonitor:
             children = parallel.get((sname, run_id))
             if children:
                 progress = runner_hints.get("training_progress") or _owner_local_progress(
-                    job["local_out"], min_epoch=cr_st or cr_upd
+                    job["local_out"],
+                    min_epoch=cr_st or cr_upd,
+                    json_cache=self._owner_progress_cache,
+                    cache_lock=self._lock,
                 )
                 sync = "pending"
                 if job["sync_issue"]:

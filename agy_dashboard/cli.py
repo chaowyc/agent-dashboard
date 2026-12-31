@@ -400,16 +400,17 @@ def render_cli_report(
             main_b_list = [b for b in cq_buckets if b.get("is_main_pool", True)] or cq_buckets
             p_raw = str(cq.get("plan_type") or "")
             ptag = "" if p_raw in ("", "custom") else p_raw.upper()
+            hist_qual = f" {DIM}(hist official){RESET}" if not cq.get("is_official_provider", True) else ""
             if main_b_list:
                 b0 = main_b_list[0]
                 if b0.get("is_stale_reset") or b0.get("remaining_percent") is None:
-                    cq_tag = f"   {BOLD}Quota:{RESET} {YELLOW}{(ptag + ' ') if ptag else ''}awaiting sync{RESET}"
+                    cq_tag = f"   {BOLD}Quota:{RESET} {YELLOW}{(ptag + ' ') if ptag else ''}awaiting sync{RESET}{hist_qual}"
                 else:
                     rem_p = float(b0.get("remaining_percent") or 0.0)
                     col_q = RED if rem_p < 25 else (YELLOW if rem_p < 45 else GREEN)
-                    cq_tag = f"   {BOLD}Quota:{RESET} {col_q}{(ptag + ' ') if ptag else ''}{rem_p:.1f}% left{RESET}"
+                    cq_tag = f"   {BOLD}Quota:{RESET} {col_q}{(ptag + ' ') if ptag else ''}{rem_p:.1f}% left{RESET}{hist_qual}"
             elif (cq.get("credits") or {}).get("unlimited"):
-                cq_tag = f"   {BOLD}Quota:{RESET} {GREEN}{(ptag + ' ') if ptag else ''}Unlimited{RESET}"
+                cq_tag = f"   {BOLD}Quota:{RESET} {GREEN}{(ptag + ' ') if ptag else ''}Unlimited{RESET}{hist_qual}"
         lines.append(
             f"{BOLD}{MAGENTA}🤖 Codex ({cdx.get('model_provider') or 'local'}):{RESET} "
             f"{GREEN if cdx_s.get('active_terminal_count') else DIM}{cdx_s.get('active_terminal_count', 0)}{RESET}/{cdx_s.get('root_thread_count', 0)} active{cq_tag}   "

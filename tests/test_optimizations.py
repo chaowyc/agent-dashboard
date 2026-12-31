@@ -827,19 +827,41 @@ class OptimizationsTestCase(unittest.TestCase):
             self.assertIn("sess-act", ev1)
 
             orig_scandir = os.scandir
+            orig_lstat = os.lstat
             scandir_targets: list[str] = []
+            lstat_targets: list[str] = []
 
             def tracking_scandir(path="."):  # type: ignore[no-untyped-def]
                 scandir_targets.append(os.path.abspath(str(path)))
                 return orig_scandir(path)
 
-            with mock.patch("agy_dashboard.colab_monitor.os.scandir", side_effect=tracking_scandir):
+            def tracking_lstat(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+                lstat_targets.append(os.path.abspath(str(path)))
+                return orig_lstat(path, *args, **kwargs)
+
+            with mock.patch("agy_dashboard.colab_monitor.os.scandir", side_effect=tracking_scandir), mock.patch(
+                "agy_dashboard.colab_monitor.os.lstat", side_effect=tracking_lstat
+            ):
                 _, ev2 = mon._scan_task_logs(now_sec, active_cids={cid_act})
 
             self.assertIn("sess-old", ev2)
             self.assertIn("sess-act", ev2)
-            self.assertNotIn(os.path.abspath(old_tasks), scandir_targets)
-            self.assertIn(os.path.abspath(act_tasks), scandir_targets)
+            # Both unchanged directories avoid `os.scandir`; inactive >12h skips per-file `lstat` while active keeps live per-file check
+            self.assertEqual(scandir_targets, [])
+            self.assertNotIn(os.path.abspath(log_old), lstat_targets)
+            self.assertIn(os.path.abspath(log_act), lstat_targets)
+
+            # In-place append to active log (without changing directory mtime) is visible immediately on next scan
+            act_dir_st = orig_lstat(act_tasks)
+            with open(log_act, "a", encoding="utf-8") as f:
+                f.write("colab-run -s sess-act-2 -- command\n")
+            os.utime(act_tasks, ns=(act_dir_st.st_atime_ns, act_dir_st.st_mtime_ns))
+            _, ev3 = mon._scan_task_logs(now_sec + 1, active_cids={cid_act})
+            self.assertIn("sess-act", ev3)
+            with open(os.path.join(act_tasks, "task_act_new.log"), "w", encoding="utf-8") as f:
+                f.write("colab-run -s sess-act-new -- command\n")
+            _, ev4 = mon._scan_task_logs(now_sec + 2, active_cids={cid_act})
+            self.assertIn("sess-act-new", ev4)
 
     def test_terminal_bridge_single_git_status_v2_and_ttl_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:

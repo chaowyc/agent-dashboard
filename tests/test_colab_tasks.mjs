@@ -171,3 +171,37 @@ test("renderColab suppresses single-job driveBadge on multi-task VM card and fla
   assert.match(vmsHtml, /同卡任务 · 1 \/ 2 运行中/);
   assert.doesNotMatch(vmsHtml, /rclone→Drive #2/);
 });
+
+test("renderColabLifecycle surfaces running parallel tasks when owner is warm-held (SUCCEEDED_HELD_WARM)", () => {
+  const nowSec = 1798700000;
+  const warmJob = {
+    job_id: "gpu-warm:own-w",
+    session: "gpu-warm",
+    run_id: "own-w",
+    source: "colab_run",
+    is_live: true,
+    overall_state: "hold",
+    overall_label: "完成暖保留",
+    current_step: 6,
+    sku_label: "T4",
+    stages: [],
+    tasks: [
+      { role: "owner", run_id: "own-w", name: "owner-done", phase: "hold", step: 100, sync: "drive", updated_epoch: nowSec - 20 },
+      { role: "parallel", run_id: "par-w", name: "still-training", phase: "running", step: 64, sync: "drive", updated_epoch: nowSec - 4 },
+    ],
+  };
+  state.colabJobFilter = "all";
+  state.colabJobSearch = "";
+  renderColabLifecycle(
+    {
+      fleet: { running_count: 0, warm_hold_count: 1 },
+      active_vms: [],
+      agent_jobs: [warmJob],
+      agent_jobs_all: [warmJob],
+      agent_jobs_all_count: 1,
+    },
+    nowSec,
+    "5h"
+  );
+  assert.match(elements.get("colab-jobs-meta").textContent, /1 个并行任务运行中 · 1 暖保留/);
+});

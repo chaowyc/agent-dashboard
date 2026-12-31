@@ -275,6 +275,1181 @@ class ColabRunIntegrationTestCase(unittest.TestCase):
             self.assertEqual(ended_tasks[t2_id], "lost")
             self.assertEqual(ended_tasks[bool_id], "failed")
 
+    def test_round4_overflow_manifest_attribution_symlinks_cache_warm_and_mobile(self) -> None:
+        from unittest import mock
+        from agy_dashboard import colab_monitor as cm
+        from agy_dashboard.collector import AgyTokenCollector
+        from agy_dashboard.external_collectors import _colab_launches
+        from agy_dashboard.mobile_gateway import MobileGateway
+
+        # 1. MEDIUM-03: `_colab_launches` excludes `--alongside-run` before `--` (including across shell redirections)
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu --alongside-run own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run --alongside-run=own1 -s lab-gpu -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu > child.log --alongside-run own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu 2>/dev/null --alongside-run=own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu 2>&1 --alongside-run own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu 2>&1 --task-name 'ablation (B)' --alongside-run own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu --task-name=\"a;b|c(d)\" --alongside-run=own1 -- python3 run.py"}),
+            [],
+        )
+        self.assertEqual(
+            _colab_launches("exec_command", {"cmd": "colab-run run -s lab-gpu -- python3 run.py --alongside-run own1"}),
+            ["lab-gpu"],
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            now = int(time.time())
+            session = "r4-gpu"
+
+            # AGY native task-*.log with Parallel run banner must not emit ownership signal
+            par_task_log = root / "task-par.log"
+            par_task_log.write_text(
+                f"[15:00:00] [colab-run:{session}] Parallel run: /tmp/out -> gdrive:proj/out\n"
+                f"[15:00:02] [colab-run:{session}] Parallel VM pid: 4242 log: /content/parallel_x.log\n",
+                encoding="utf-8",
+            )
+            mon = ColabMonitor(
+                cli_dir=str(root / "cli"),
+                colab_dir=tmpdir,
+                cache_path=str(root / "cache.json"),
+                ledger_path=str(root / "ledger.jsonl"),
+                enable_cloud_probe=False,
+                colab_run_state_dir=str(root / "state"),
+            )
+            st_par = par_task_log.stat()
+            parsed_par_log = mon._parse_single_task_log(str(par_task_log), st_par.st_size, int(st_par.st_mtime))
+            self.assertIsNotNone(parsed_par_log)
+            self.assertFalse(parsed_par_log["is_ownership_signal"])
+
+            # Setup live T4 VM and owner state
+            (root / "sessions.json").write_text(
+                json.dumps({session: dict(name=session, endpoint="gpu-r4", accelerator="T4", variant="GPU")})
+            )
+            state = root / "state"
+            index = state / "parallel" / session
+            index.mkdir(parents=True)
+
+            # MEDIUM-04: Intermediate directory symlink for owner AND child must be rejected; FIFO must not block
+            real_secret_dir = root / "real_secret"
+            real_secret_dir.mkdir()
+            mid_link = root / "mid_link"
+            os.symlink(real_secret_dir, mid_link)
+            owner_via_link = mid_link / "owner_out"
+            owner_via_link.mkdir()
+            (owner_via_link / "progress.json").write_text(json.dumps({"step": 777, "tag": "leaked"}))
+            self.assertEqual(cm._owner_local_progress(str(owner_via_link)), {})
+
+            fifo_dir = root / "fifo_holder"
+            fifo_dir.mkdir()
+            fifo_p = fifo_dir / "progress.json"
+            os.mkfifo(str(fifo_p))
+            self.assertEqual(cm._read_task_json(fifo_p), (None, 0))
+
+            owner_out = root / "owner_clean"
+            owner_out.mkdir()
+            (owner_out / "progress.json").write_text(json.dumps({"step": 50, "tag": "owner-ok"}))
+            (state / f"{session}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        run_id="own-r4",
+                        endpoint="gpu-r4",
+                        phase="RUNNING",
+                        pid=os.getpid(),
+                        local_out=str(owner_out),
+                        allocated_gpu="T4",
+                        started_utc=datetime.fromtimestamp(now - 60, tz=timezone.utc).isoformat(),
+                        updated_utc=datetime.fromtimestamp(now - 5, tz=timezone.utc).isoformat(),
+                    )
+                )
+            )
+
+            # HIGH-02: `interval: 1e308` & `started_epoch: 1e308` must never raise OverflowError
+            c_huge = "01_huge_interval"
+            c_huge_out = root / "exp_huge" / c_huge
+            c_huge_out.mkdir(parents=True)
+            ident_huge = dict(session=session, owner="own-r4", run_id=c_huge)
+            (c_huge_out / "parallel_run.json").write_text(json.dumps(ident_huge))
+            (c_huge_out / "progress.json").write_text(json.dumps({"step": 9}))
+            (index / f"{c_huge}.json").write_text(
+                json.dumps(dict(ident_huge, local_out=str(c_huge_out), interval=1e308, started_epoch=1e308, sync="drive"))
+            )
+
+            # MEDIUM-04: Child whose intermediate parent directory is a symlink must be rejected
+            c_mid = "02_mid_symlink"
+            c_mid_real = real_secret_dir / c_mid
+            c_mid_real.mkdir()
+            ident_mid = dict(session=session, owner="own-r4", run_id=c_mid)
+            (c_mid_real / "parallel_run.json").write_text(json.dumps(ident_mid))
+            (c_mid_real / "progress.json").write_text(json.dumps({"step": 88}))
+            (index / f"{c_mid}.json").write_text(
+                json.dumps(dict(ident_mid, local_out=str(mid_link / c_mid), started_epoch=now - 40))
+            )
+
+            # HIGH-03: Incomplete completion manifests (`exit_code: 0` without `session` / `missing_expected_files: false`)
+            c_inc1 = "03_inc_no_sess"
+            c_inc1_out = root / "exp_inc1" / c_inc1
+            c_inc1_out.mkdir(parents=True)
+            id_inc1 = dict(session=session, owner="own-r4", run_id=c_inc1)
+            (c_inc1_out / "parallel_run.json").write_text(json.dumps(id_inc1))
+            (c_inc1_out / f"_colab_run_manifest_{session}.json").write_text(json.dumps({"run_id": c_inc1, "exit_code": 0}))
+            (index / f"{c_inc1}.json").write_text(
+                json.dumps(dict(id_inc1, local_out=str(c_inc1_out), started_epoch=now - 35, sync="drive"))
+            )
+
+            c_inc2 = "04_inc_bool_mef"
+            c_inc2_out = root / "exp_inc2" / c_inc2
+            c_inc2_out.mkdir(parents=True)
+            id_inc2 = dict(session=session, owner="own-r4", run_id=c_inc2)
+            (c_inc2_out / "parallel_run.json").write_text(json.dumps(id_inc2))
+            (c_inc2_out / f"_colab_run_manifest_{session}.json").write_text(
+                json.dumps({"session": session, "run_id": c_inc2, "exit_code": 0, "missing_expected_files": False})
+            )
+            (index / f"{c_inc2}.json").write_text(
+                json.dumps(dict(id_inc2, local_out=str(c_inc2_out), started_epoch=now - 30, sync="drive"))
+            )
+
+            c_ok = "05_valid_done"
+            c_ok_out = root / "exp_ok" / c_ok
+            c_ok_out.mkdir(parents=True)
+            id_ok = dict(session=session, owner="own-r4", run_id=c_ok)
+            (c_ok_out / "parallel_run.json").write_text(json.dumps(id_ok))
+            (c_ok_out / f"_colab_run_manifest_{session}.json").write_text(
+                json.dumps({"session": session, "run_id": c_ok, "exit_code": 0, "missing_expected_files": []})
+            )
+            (index / f"{c_ok}.json").write_text(
+                json.dumps(dict(id_ok, local_out=str(c_ok_out), started_epoch=now - 20, sync="drive"))
+            )
+
+            # MEDIUM-03 attribution: owner thread launched owner run; child thread had empty launches after filtering
+            ext_threads = {
+                "codex": [
+                    {"id": "cdx-owner", "title": "Owner Thread", "colab_launches": [(session, now - 60)], "workspace_path": ""},
+                    {"id": "cdx-child", "title": "Child Thread", "colab_launches": [], "workspace_path": ""},
+                ]
+            }
+            res1 = mon.collect(
+                threads=[],
+                find_root_fn=None,
+                window_seconds=3600,
+                now_sec=now,
+                ps_override="",
+                external_threads=ext_threads,
+            )
+            vm0 = res1["active_vms"][0]
+            self.assertEqual(vm0["thread_id"], "cdx-owner")
+            self.assertAlmostEqual(res1["ccu"]["by_provider"]["codex"]["burn_rate_hourly"], 1.32, places=2)
+            t_map = {t["run_id"]: t["phase"] for t in vm0["tasks"]}
+            self.assertNotIn(c_mid, t_map)
+            self.assertEqual(t_map[c_huge], "running")
+            self.assertEqual(t_map[c_inc1], "stale")
+            self.assertEqual(t_map[c_inc2], "stale")
+            self.assertEqual(t_map[c_ok], "done")
+
+            # HIGH-02 through AgyTokenCollector.collect()
+            (root / "cli").mkdir(exist_ok=True)
+            full_col = AgyTokenCollector(
+                cli_dir=str(root / "cli"),
+                include_desktop=False,
+                quota_cache_path=str(root / "qcache.json"),
+                auth_spans_cache_path=str(root / "aspans.json"),
+                colab_dir=tmpdir,
+                colab_cache_path=str(root / "cache.json"),
+                colab_ledger_path=str(root / "ledger.jsonl"),
+                enable_colab_cloud=False,
+                colab_run_state_dir=str(state),
+                codex_dir=str(root / "empty_codex"),
+                dsh_dir=str(root / "empty_dsh"),
+                review_db_path=str(root / "rev.sqlite"),
+                review_config_path=str(root / "rev.json"),
+                review_hooks_json_path=str(root / "hooks.json"),
+                enable_remote_control=False,
+                enable_feishu_bridge=False,
+                enable_away_mode=False,
+                enable_quota_probe=False,
+            )
+            agg_payload = full_col.collect(window="5h")
+            self.assertEqual(agg_payload["colab"]["fleet"]["slots_used"], 1)
+
+            # MEDIUM-05: 509 valid indexes for one (session, owner) in dedicated session `cap509-gpu`
+            # Cold enumerates <=256 entries, Hot enumerates 0 entries & 0 JSON reads, 1 changed re-reads 1 JSON
+            cap_sess = "cap509-gpu"
+            cap_state = root / "state_cap509"
+            cap_idx_dir = cap_state / "parallel" / cap_sess
+            cap_idx_dir.mkdir(parents=True)
+            for idx_509 in range(509):
+                cid_509 = f"w_{idx_509:04d}"
+                cout_509 = root / "cap_outs" / cid_509
+                cout_509.mkdir(parents=True)
+                id_509 = {"session": cap_sess, "owner": "cap-own", "run_id": cid_509}
+                (cout_509 / "parallel_run.json").write_text(json.dumps(id_509))
+                (cout_509 / "progress.json").write_text(json.dumps({"step": idx_509}))
+                (cap_idx_dir / f"{cid_509}.json").write_text(
+                    json.dumps(dict(id_509, local_out=str(cout_509), started_epoch=now - 600 + idx_509, sync="drive"))
+                )
+            idx_cache_509: cm.OrderedDict = cm.OrderedDict()
+            dir_cache_509: cm.OrderedDict = cm.OrderedDict()
+            orig_scandir = os.scandir
+            orig_read = cm._read_task_json
+            enum_count = 0
+            read_paths: list[str] = []
+
+            class _CountingScanDir:
+                def __init__(self, inner):
+                    self._inner = inner
+
+                def __enter__(self):
+                    self._it = self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self._inner.__exit__(*exc)
+
+                def __iter__(self):
+                    return self
+
+                def __next__(self):
+                    nonlocal enum_count
+                    val = next(self._it)
+                    enum_count += 1
+                    return val
+
+            def _counting_scandir(p):
+                return _CountingScanDir(orig_scandir(p))
+
+            def _counting_read(p: Path):
+                read_paths.append(str(p))
+                return orig_read(p)
+
+            with mock.patch("os.scandir", side_effect=_counting_scandir), mock.patch.object(
+                cm, "_read_task_json", side_effect=_counting_read
+            ):
+                cold_509 = cm._parallel_tasks(
+                    str(cap_state),
+                    now,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                cold_enum = enum_count
+                cold_idx_reads = sum(1 for p in read_paths if "/parallel/cap509-gpu/" in p)
+                self.assertEqual(cold_enum, 509)
+                self.assertEqual(cold_idx_reads, 256)
+                self.assertEqual(len(cold_509[(cap_sess, "cap-own")]), 64)
+
+                enum_count = 0
+                read_paths.clear()
+                hot_509 = cm._parallel_tasks(
+                    str(cap_state),
+                    now,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                self.assertEqual(enum_count, 0)
+                # ZERO JSON reads across BOTH index files AND child-output files (`parallel_run.json` / `progress.json` / manifest)!
+                self.assertEqual(len(read_paths), 0)
+                self.assertEqual(len(hot_509[(cap_sess, "cap-own")]), 64)
+
+                # Mutate one cached index file in place without changing directory entry set
+                first_cached_idx = next(Path(k) for k in idx_cache_509.keys() if "/parallel/cap509-gpu/" in k)
+                cur_obj = json.loads(first_cached_idx.read_text())
+                cur_obj["sync"] = "local"
+                first_cached_idx.write_text(json.dumps(cur_obj))
+                os.utime(first_cached_idx, (now + 5, now + 5))
+                enum_count = 0
+                read_paths.clear()
+                upd_509 = cm._parallel_tasks(
+                    str(cap_state),
+                    now,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                self.assertEqual(enum_count, 0)
+                self.assertEqual(len(read_paths), 1)
+                self.assertEqual(len(upd_509[(cap_sess, "cap-own")]), 64)
+
+                # Sub-case A: Create an empty `future.json`, collect once, then atomically replace it with a valid running child!
+                future_id = "future"
+                (cap_idx_dir / f"{future_id}.json").write_text("")
+                _ = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 10,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                future_out = root / "cap_outs" / future_id
+                future_out.mkdir(parents=True)
+                future_ident = {"session": cap_sess, "owner": "cap-own", "run_id": future_id}
+                (future_out / "parallel_run.json").write_text(json.dumps(future_ident))
+                (future_out / "progress.json").write_text(json.dumps({"step": 7}))
+                os.utime(future_out / "progress.json", (now + 15, now + 15))
+                tmp_fut = cap_idx_dir / f"{future_id}.tmp"
+                tmp_fut.write_text(
+                    json.dumps(dict(future_ident, local_out=str(future_out), started_epoch=now + 15, sync="drive"))
+                )
+                os.utime(tmp_fut, (now + 15, now + 15))
+                tmp_fut.replace(cap_idx_dir / f"{future_id}.json")
+                after_fut = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 16,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                fut_map = {t["run_id"]: (t["phase"], t["step"]) for t in after_fut[(cap_sess, "cap-own")]}
+                self.assertEqual(fut_map.get(future_id), ("running", 7))
+                read_paths.clear()
+                after_fut_hot = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 16,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                self.assertEqual(len(read_paths), 0)
+                self.assertIn(future_id, [t["run_id"] for t in after_fut_hot[(cap_sess, "cap-own")]])
+
+                # Sub-case B: 4,500 historical indexes + 1 newly published running child beyond entry 4,096
+                for extra_i in range(509, 4500):
+                    eid = f"w_{extra_i:04d}"
+                    (cap_idx_dir / f"{eid}.json").write_text(
+                        json.dumps({"session": cap_sess, "owner": "old-own", "run_id": eid})
+                    )
+                _ = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 18,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                fresh_id = "zz_fresh_child"
+                fresh_out = root / "cap_outs" / fresh_id
+                fresh_out.mkdir(parents=True)
+                fresh_ident = {"session": cap_sess, "owner": "cap-own", "run_id": fresh_id}
+                (fresh_out / "parallel_run.json").write_text(json.dumps(fresh_ident))
+                (fresh_out / "progress.json").write_text(json.dumps({"step": 7}))
+                os.utime(fresh_out / "progress.json", (now + 20, now + 20))
+                tmp_fresh = cap_idx_dir / f"{fresh_id}.tmp"
+                tmp_fresh.write_text(
+                    json.dumps(dict(fresh_ident, local_out=str(fresh_out), started_epoch=now + 20, sync="drive"))
+                )
+                os.utime(tmp_fresh, (now + 20, now + 20))
+                tmp_fresh.replace(cap_idx_dir / f"{fresh_id}.json")
+
+                read_paths.clear()
+                inc_4501 = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 25,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                self.assertIn(fresh_id, [t["run_id"] for t in inc_4501[(cap_sess, "cap-own")]])
+                read_paths.clear()
+                hot_4501 = cm._parallel_tasks(
+                    str(cap_state),
+                    now + 25,
+                    known_owners={(cap_sess, "cap-own")},
+                    index_cache=idx_cache_509,
+                    dir_cache=dir_cache_509,
+                )
+                self.assertEqual(len(read_paths), 0)
+                self.assertIn(fresh_id, [t["run_id"] for t in hot_4501[(cap_sess, "cap-own")]])
+                fresh_cold_4501 = cm._parallel_tasks(str(cap_state), now + 25, known_owners={(cap_sess, "cap-own")})
+                self.assertIn(fresh_id, [t["run_id"] for t in fresh_cold_4501[(cap_sess, "cap-own")]])
+
+                # Also verify `_MAX_PARALLEL_DIR_SCAN` ceiling strictly bounds total `os.scandir` entries on empty flood
+                empty_state = root / "state_empty_flood"
+                empty_dir = empty_state / "parallel" / "flood-gpu"
+                empty_dir.mkdir(parents=True)
+                for emp_i in range(200):
+                    (empty_dir / f"emp_{emp_i:04d}.json").write_text("")
+                enum_count = 0
+                with mock.patch.object(cm, "_MAX_PARALLEL_DIR_SCAN", 128):
+                    _ = cm._parallel_tasks(str(empty_state), now, known_owners={("flood-gpu", "own")})
+                self.assertEqual(enum_count, 128)
+
+                # Sub-case A2 (>64 / 257 empty placeholders populated IN-PLACE without changing parent dir timestamps):
+                inplace_state = root / "state_inplace_257"
+                inplace_sess = "inplace-gpu"
+                inplace_idx_dir = inplace_state / "parallel" / inplace_sess
+                inplace_idx_dir.mkdir(parents=True)
+                for emp_j in range(256):
+                    (inplace_idx_dir / f"emp_{emp_j:04d}.json").write_text("")
+                fut257_id = "zz_future_257"
+                fut257_idx = inplace_idx_dir / f"{fut257_id}.json"
+                fut257_idx.write_text("")
+                fut257_out = root / "inplace_outs" / fut257_id
+                fut257_out.mkdir(parents=True)
+                fut257_ident = {"session": inplace_sess, "owner": "inp-own", "run_id": fut257_id}
+                (fut257_out / "parallel_run.json").write_text(json.dumps(fut257_ident))
+                (fut257_out / "progress.json").write_text(json.dumps({"step": 7}))
+                os.utime(fut257_out / "progress.json", (now + 10, now + 10))
+                (inplace_state / f"{inplace_sess}.json").write_text(
+                    json.dumps(
+                        {
+                            "session": inplace_sess,
+                            "run_id": "inp-own",
+                            "endpoint": "ep-inp",
+                            "phase": "RUNNING",
+                            "vm_released": False,
+                            "allocated_gpu": "T4",
+                            "started_epoch": now - 30,
+                            "updated_epoch": now,
+                            "updated_utc": datetime.now(timezone.utc).isoformat(),
+                        }
+                    )
+                )
+                (root / "inplace_sessions.json").write_text(
+                    json.dumps({inplace_sess: {"name": inplace_sess, "endpoint": "ep-inp", "accelerator": "T4", "variant": "GPU"}})
+                )
+                inp_mon = ColabMonitor(
+                    cli_dir=str(root / "inp_cli"),
+                    colab_dir=str(root / "inp_colab"),
+                    cache_path=str(root / "inp_cache.json"),
+                    ledger_path=str(root / "inp_ledger.jsonl"),
+                    enable_cloud_probe=False,
+                    colab_run_state_dir=str(inplace_state),
+                )
+                (root / "inp_colab").mkdir(parents=True, exist_ok=True)
+                (root / "inp_colab" / "sessions.json").write_text(
+                    json.dumps({inplace_sess: {"name": inplace_sess, "endpoint": "ep-inp", "accelerator": "T4", "variant": "GPU"}})
+                )
+                snap_emp_init = inp_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 10, ps_override="")
+                self.assertEqual(snap_emp_init["active_vms"][0].get("tasks", []), [])
+                self.assertEqual(snap_emp_init["agent_jobs_all"][0].get("tasks", []), [])
+
+                dir_st_before = os.lstat(inplace_idx_dir)
+                with open(fut257_idx, "w", encoding="utf-8") as f_ip:
+                    f_ip.write(json.dumps(dict(fut257_ident, local_out=str(fut257_out), started_epoch=now + 10, sync="drive")))
+                os.utime(inplace_idx_dir, ns=(dir_st_before.st_atime_ns, dir_st_before.st_mtime_ns))
+
+                snap_emp_pop = inp_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 12, ps_override="")
+                for holder_tasks in (snap_emp_pop["agent_jobs_all"][0]["tasks"], snap_emp_pop["active_vms"][0]["tasks"]):
+                    t_map = {t["run_id"]: (t["phase"], t["step"]) for t in holder_tasks}
+                    self.assertEqual(t_map.get(fut257_id), ("running", 7))
+
+                enum_count = 0
+                read_paths.clear()
+                snap_emp_hot1 = inp_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 12, ps_override="")
+                snap_emp_hot2 = inp_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 12, ps_override="")
+                self.assertEqual(enum_count, 0)
+                self.assertEqual(len(read_paths), 0)
+                for snap_h in (snap_emp_hot1, snap_emp_hot2):
+                    for holder_tasks in (snap_h["agent_jobs_all"][0]["tasks"], snap_h["active_vms"][0]["tasks"]):
+                        t_map = {t["run_id"]: (t["phase"], t["step"]) for t in holder_tasks}
+                        self.assertEqual(t_map.get(fut257_id), ("running", 7))
+
+                # Sub-case C2 (Multi-session + multi-owner: 10 sessions x 3 owners/session = 30 owners w/ owner progress.json
+                # + 2,560 complete children = 10,270 JSON files; verify 0 unfiltered directory enumerations and 0 JSON reads
+                # across both Hot passes even when `_MAX_PARALLEL_JSON_CACHE` is tightened to exact child working set `10,240`,
+                # plus automatic session discovery `known_owners=None` achieving 0 unfiltered Hot directory enumerations):
+                ms_state = root / "state_multisess_10"
+                ms_state.mkdir(parents=True)
+                ms_hist_lines: list[str] = []
+                for s_idx in range(10):
+                    s_nm = f"ms-gpu-{s_idx:02d}"
+                    owners_for_sess = [f"ms-own-{s_idx:02d}-{o_k}" for o_k in range(3)]
+                    for o_k, o_id in enumerate(owners_for_sess):
+                        o_out = root / "ms_owner_outs" / s_nm / o_id
+                        o_out.mkdir(parents=True)
+                        (o_out / "progress.json").write_text(json.dumps({"step": 100 + o_k, "tag": f"owner-{o_k}"}))
+                        os.utime(o_out / "progress.json", (now - 350, now - 350))
+                        ms_hist_lines.append(
+                            json.dumps(
+                                {
+                                    "session": s_nm,
+                                    "run_id": o_id,
+                                    "local_out": str(o_out),
+                                    "phase": "COMPLETED",
+                                    "exit_code": 0,
+                                    "vm_released": True,
+                                    "allocated_gpu": "T4",
+                                    "started_epoch": now - 600 + o_k * 10,
+                                    "updated_epoch": now - 300 + o_k * 10,
+                                    "finished_epoch": now - 300 + o_k * 10,
+                                }
+                            )
+                        )
+                    s_pdir = ms_state / "parallel" / s_nm
+                    s_pdir.mkdir(parents=True)
+                    for c_i in range(256):
+                        cid = f"c_{c_i:03d}"
+                        o_id = owners_for_sess[c_i % 3]
+                        cout = root / "ms_outs" / s_nm / cid
+                        cout.mkdir(parents=True)
+                        cident = {"session": s_nm, "owner": o_id, "run_id": cid}
+                        (cout / "parallel_run.json").write_text(json.dumps(cident))
+                        (cout / "progress.json").write_text(json.dumps({"step": c_i}))
+                        (cout / f"_colab_run_manifest_{s_nm}.json").write_text(
+                            json.dumps({"session": s_nm, "run_id": cid, "exit_code": 0, "missing_expected_files": []})
+                        )
+                        (s_pdir / f"{cid}.json").write_text(
+                            json.dumps(dict(cident, local_out=str(cout), started_epoch=now - 500 + c_i, sync="drive"))
+                        )
+                (ms_state / "runs_history.jsonl").write_text("\n".join(ms_hist_lines) + "\n")
+                ms_mon = ColabMonitor(
+                    cli_dir=str(root / "ms_cli"),
+                    colab_dir=str(root / "ms_colab"),
+                    cache_path=str(root / "ms_cache.json"),
+                    ledger_path=str(root / "ms_ledger.jsonl"),
+                    enable_cloud_probe=False,
+                    colab_run_state_dir=str(ms_state),
+                )
+                with mock.patch.object(cm, "_MAX_PARALLEL_JSON_CACHE", 10 * 256 * 4):
+                    read_paths.clear()
+                    enum_count = 0
+                    ms_cold = ms_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                    self.assertEqual(len(ms_cold["agent_jobs_all"]), 30)
+                    self.assertEqual(len(read_paths), 10 * 256 * 4 + 30)
+                    read_paths.clear()
+                    enum_count = 0
+                    ms_hot1 = ms_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                    ms_hot2 = ms_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                    self.assertEqual(enum_count, 0)
+                    self.assertEqual(len(read_paths), 0)
+                    self.assertEqual(len(ms_hot1["agent_jobs_all"]), 30)
+                    self.assertEqual(len(ms_hot2["agent_jobs_all"]), 30)
+
+                # Automatic session discovery (`known_owners=None`) also yields 0 unfiltered directory scans & 0 reads on Hot passes
+                auto_ic: cm.OrderedDict = cm.OrderedDict()
+                auto_dc: cm.OrderedDict = cm.OrderedDict()
+                _ = cm._parallel_tasks(str(ms_state), now, known_owners=None, index_cache=auto_ic, dir_cache=auto_dc)
+                read_paths.clear()
+                enum_count = 0
+                auto_h1 = cm._parallel_tasks(str(ms_state), now, known_owners=None, index_cache=auto_ic, dir_cache=auto_dc)
+                auto_h2 = cm._parallel_tasks(str(ms_state), now, known_owners=None, index_cache=auto_ic, dir_cache=auto_dc)
+                self.assertEqual(enum_count, 0)
+                self.assertEqual(len(read_paths), 0)
+                self.assertEqual(len(auto_h1), 30)
+                self.assertEqual(len(auto_h2), 30)
+
+            # Sub-case C3 (Whole-collector Hot zero-scandir & zero-JSON-decoder guarantee across 130 session stores,
+            # active recent task logs, runner-log JSON hints, and live dynamic updates):
+            wc_root = root / "whole_collector"
+            wc_cli = wc_root / "cli"
+            wc_colab = wc_root / "colab"
+            wc_state = wc_root / "state"
+            wc_colab.mkdir(parents=True)
+            (wc_colab / "history").mkdir(parents=True)
+            (wc_cli / "presence").mkdir(parents=True)
+            wc_state.mkdir(parents=True)
+            wc_sess = "wc-gpu-00"
+            wc_owner = "wc-own-00"
+            (wc_colab / "sessions.json").write_text(
+                json.dumps({wc_sess: {"name": wc_sess, "endpoint": "ep-wc-00", "accelerator": "T4", "variant": "GPU"}})
+            )
+            # 129 additional scratch session-store files -> 130 total stores (crossing the 128/129 LRU boundary)
+            for st_i in range(129):
+                cid_i = f"10000000-0000-4000-8000-{st_i:012d}"
+                scr_d = wc_cli / "brain" / cid_i / "scratch"
+                scr_d.mkdir(parents=True)
+                (scr_d / "colab_sessions.json").write_text(
+                    json.dumps(
+                        {
+                            f"aux-{st_i}": {
+                                "name": f"aux-{st_i}",
+                                "endpoint": f"ep-aux-{st_i}",
+                                "accelerator": "T4",
+                                "variant": "GPU",
+                            }
+                        }
+                    )
+                )
+            # Active conversation with a recent (<12h) task log
+            act_cid = "20000000-0000-4000-8000-000000000001"
+            act_tdir = wc_cli / "brain" / act_cid / ".system_generated" / "tasks"
+            act_tdir.mkdir(parents=True)
+            act_tlog = act_tdir / "task_live.log"
+            act_tlog.write_text(f"[colab-run:{wc_sess}] [COLAB-RUN-HB] {{\"stage\": \"running\"}}\n")
+            os.utime(act_tlog, (now - 5, now - 5))
+
+            # Owner runner log containing JSON stage & step hints
+            wc_rlog = wc_root / "colab_run_wc.log"
+            wc_rlog.write_text('[COLAB-RUN-STAGE] {"stage":"training"}\n{"step":88}\n')
+            os.utime(wc_rlog, (now - 2, now - 2))
+            wc_owner_out = wc_root / "owner_out"
+            wc_owner_out.mkdir(parents=True)
+            (wc_state / f"{wc_sess}.json").write_text(
+                json.dumps(
+                    {
+                        "session": wc_sess,
+                        "run_id": wc_owner,
+                        "endpoint": "ep-wc-00",
+                        "phase": "RUNNING",
+                        "vm_released": False,
+                        "allocated_gpu": "T4",
+                        "local_out": str(wc_owner_out),
+                        "log_file": str(wc_rlog),
+                        "started_epoch": now - 60,
+                        "updated_epoch": now - 2,
+                        "updated_utc": datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+            )
+            wc_pdir = wc_state / "parallel" / wc_sess
+            wc_pdir.mkdir(parents=True)
+            wc_c1_out = wc_root / "children" / "c_01"
+            wc_c1_out.mkdir(parents=True)
+            wc_c1_id = {"session": wc_sess, "owner": wc_owner, "run_id": "c_01"}
+            (wc_c1_out / "parallel_run.json").write_text(json.dumps(wc_c1_id))
+            (wc_c1_out / "progress.json").write_text(json.dumps({"step": 7}))
+            os.utime(wc_c1_out / "progress.json", (now - 2, now - 2))
+            (wc_pdir / "c_01.json").write_text(
+                json.dumps(dict(wc_c1_id, local_out=str(wc_c1_out), started_epoch=now - 20, sync="drive"))
+            )
+
+            wc_mon = ColabMonitor(
+                cli_dir=str(wc_cli),
+                colab_dir=str(wc_colab),
+                cache_path=str(wc_root / "wc_cache.json"),
+                ledger_path=str(wc_root / "wc_ledger.jsonl"),
+                enable_cloud_probe=False,
+                colab_run_state_dir=str(wc_state),
+            )
+            scandir_invocations = 0
+            decode_invocations = 0
+            real_scandir = os.scandir
+            real_decode = json._default_decoder.decode
+
+            def _track_scandir_calls(*a, **kw):
+                nonlocal scandir_invocations
+                scandir_invocations += 1
+                return real_scandir(*a, **kw)
+
+            def _track_decode_calls(s, *a, **kw):
+                nonlocal decode_invocations
+                decode_invocations += 1
+                return real_decode(s, *a, **kw)
+
+            with mock.patch("os.scandir", side_effect=_track_scandir_calls), mock.patch.object(
+                json._default_decoder, "decode", side_effect=_track_decode_calls
+            ):
+                wc_cold = wc_mon.collect(
+                    threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="", active_cids={act_cid}
+                )
+                wc_job_cold = next(j for j in wc_cold["agent_jobs_all"] if j["session"] == wc_sess)
+                self.assertEqual(
+                    [(t["run_id"], t["step"]) for t in wc_job_cold["tasks"]],
+                    [(wc_owner, 88), ("c_01", 7)],
+                )
+                self.assertGreater(scandir_invocations, 0)
+                self.assertGreater(decode_invocations, 0)
+
+                # Unchanged Hot & Repeated Hot passes: literal 0 os.scandir calls and 0 JSON decoder calls
+                scandir_invocations = 0
+                decode_invocations = 0
+                wc_hot1 = wc_mon.collect(
+                    threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 1, ps_override="", active_cids={act_cid}
+                )
+                wc_hot2 = wc_mon.collect(
+                    threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 2, ps_override="", active_cids={act_cid}
+                )
+                self.assertEqual(scandir_invocations, 0)
+                self.assertEqual(decode_invocations, 0)
+                for wc_h in (wc_hot1, wc_hot2):
+                    wc_j = next(j for j in wc_h["agent_jobs_all"] if j["session"] == wc_sess)
+                    self.assertEqual([(t["run_id"], t["step"]) for t in wc_j["tasks"]], [(wc_owner, 88), ("c_01", 7)])
+
+                # Appended runner log, changed child progress, and newly created task become visible immediately
+                with open(wc_rlog, "a", encoding="utf-8") as f_rl:
+                    f_rl.write('{"step":99}\n')
+                os.utime(wc_rlog, (now + 3, now + 3))
+                (wc_c1_out / "progress.json").write_text(json.dumps({"step": 12}))
+                os.utime(wc_c1_out / "progress.json", (now + 3, now + 3))
+                wc_c2_out = wc_root / "children" / "c_02"
+                wc_c2_out.mkdir(parents=True)
+                wc_c2_id = {"session": wc_sess, "owner": wc_owner, "run_id": "c_02"}
+                (wc_c2_out / "parallel_run.json").write_text(json.dumps(wc_c2_id))
+                (wc_c2_out / "progress.json").write_text(json.dumps({"step": 4}))
+                os.utime(wc_c2_out / "progress.json", (now + 3, now + 3))
+                (wc_pdir / "c_02.json").write_text(
+                    json.dumps(dict(wc_c2_id, local_out=str(wc_c2_out), started_epoch=now + 3, sync="drive"))
+                )
+                wc_upd = wc_mon.collect(
+                    threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 4, ps_override="", active_cids={act_cid}
+                )
+                wc_job_upd = next(j for j in wc_upd["agent_jobs_all"] if j["session"] == wc_sess)
+                self.assertEqual(
+                    [(t["run_id"], t["step"]) for t in wc_job_upd["tasks"]],
+                    [(wc_owner, 99), ("c_01", 12), ("c_02", 4)],
+                )
+                # Subsequent unchanged Hot pass returns to 0 scans and 0 JSON decodes
+                scandir_invocations = 0
+                decode_invocations = 0
+                _ = wc_mon.collect(
+                    threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 5, ps_override="", active_cids={act_cid}
+                )
+                self.assertEqual(scandir_invocations, 0)
+                self.assertEqual(decode_invocations, 0)
+
+                # Sub-case C4:
+                # (1) 1,025 shared-log run IDs (with & without explicit run_id headers) -> 0 Hot decodes & 0 evictions
+                for with_hdr in (True, False):
+                    rl_sub = wc_root / f"shared_rlog_{'hdr' if with_hdr else 'nohdr'}"
+                    rl_sub.mkdir(parents=True)
+                    rl_state = rl_sub / "state"
+                    rl_state.mkdir(parents=True)
+                    shared_log = rl_sub / "colab_run_shared.log"
+                    if with_hdr:
+                        shared_log.write_text(
+                            "=== colab-run session=sh-gpu run_id=rid-1024 ===\n"
+                            '[COLAB-RUN-STAGE] {"stage":"training"}\n{"step":77}\n'
+                        )
+                    else:
+                        shared_log.write_text('[COLAB-RUN-STAGE] {"stage":"training"}\n{"step":77}\n')
+                    os.utime(shared_log, (now, now))
+                    rl_hist_rows = [
+                        json.dumps(
+                            {
+                                "session": "sh-gpu",
+                                "run_id": f"rid-{r_i:04d}",
+                                "log_file": str(shared_log),
+                                "phase": "COMPLETED",
+                                "exit_code": 0,
+                                "vm_released": True,
+                                "allocated_gpu": "T4",
+                                "started_epoch": now - 4000 + r_i,
+                                "updated_epoch": now - 2000 + r_i,
+                                "finished_epoch": now - 2000 + r_i,
+                            }
+                        )
+                        for r_i in range(1025)
+                    ]
+                    (rl_state / "runs_history.jsonl").write_text("\n".join(rl_hist_rows) + "\n")
+                    rl_mon = ColabMonitor(
+                        cli_dir=str(rl_sub / "cli"),
+                        colab_dir=str(rl_sub / "colab"),
+                        cache_path=str(rl_sub / "cache.json"),
+                        ledger_path=str(rl_sub / "ledger.jsonl"),
+                        enable_cloud_probe=False,
+                        colab_run_state_dir=str(rl_state),
+                    )
+                    _ = rl_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                    scandir_invocations = 0
+                    decode_invocations = 0
+                    _ = rl_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 1, ps_override="")
+                    _ = rl_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 2, ps_override="")
+                    self.assertEqual(scandir_invocations, 0)
+                    self.assertEqual(decode_invocations, 0)
+
+                # (2) Session-store capacity without default `sessions.json`: missing default store & empty brain dirs
+                #     do not consume valid store slots; all N valid scratch stores are returned with 0 Hot decodes
+                st_sub = wc_root / "stores_no_default"
+                st_cli = st_sub / "cli"
+                st_colab = st_sub / "colab"
+                st_colab.mkdir(parents=True)  # NO default sessions.json!
+                (st_cli / "brain" / "00000000-0000-4000-8000-000000000000" / "notes").mkdir(parents=True)
+                for s_k in range(64):
+                    sc_dir = st_cli / "brain" / f"30000000-0000-4000-8000-{s_k:012d}" / "scratch"
+                    sc_dir.mkdir(parents=True)
+                    (sc_dir / "colab_sessions.json").write_text(
+                        json.dumps({f"nd-{s_k}": {"name": f"nd-{s_k}", "endpoint": f"ep-nd-{s_k}", "accelerator": "T4", "variant": "GPU"}})
+                    )
+                st_mon = ColabMonitor(
+                    cli_dir=str(st_cli),
+                    colab_dir=str(st_colab),
+                    cache_path=str(st_sub / "cache.json"),
+                    ledger_path=str(st_sub / "ledger.jsonl"),
+                    enable_cloud_probe=False,
+                    colab_run_state_dir=str(st_sub / "state"),
+                )
+                with mock.patch.object(cm, "_MAX_SESSION_STORES", 64):
+                    by_ep_nd, _ = st_mon._load_local_session_stores([])
+                    self.assertEqual(len(by_ep_nd), 64)
+                    self.assertIn("ep-nd-63", by_ep_nd)
+                    scandir_invocations = 0
+                    decode_invocations = 0
+                    by_ep_nd_h1, _ = st_mon._load_local_session_stores([])
+                    by_ep_nd_h2, _ = st_mon._load_local_session_stores([])
+                    self.assertEqual(len(by_ep_nd_h1), 64)
+                    self.assertEqual(len(by_ep_nd_h2), 64)
+                    self.assertEqual(scandir_invocations, 0)
+                    self.assertEqual(decode_invocations, 0)
+
+                # Physical file-alias deduplication by `(st_dev, st_ino)` across hard links, symbolic links,
+                # macOS `/var` <-> `/private/var` `--config` aliases (with production `ps` header), direct
+                # `OrderedDict.popitem` instrumentation, exact endpoint-set equality, and late-alias `brain_cid`
+                # ownership backfill across exact capacity, overflow, AND >65,536 unrelated directory entries:
+                store0_path = st_cli / "brain" / f"30000000-0000-4000-8000-{0:012d}" / "scratch" / "colab_sessions.json"
+                hl_dir = st_cli / "brain" / "11111111-0000-4000-8000-000000000001" / "scratch"
+                sl_dir = st_cli / "brain" / "11111111-0000-4000-8000-000000000002" / "scratch"
+                hl_dir.mkdir(parents=True)
+                sl_dir.mkdir(parents=True)
+                os.link(store0_path, hl_dir / "colab_hardlink.json")
+                os.symlink(store0_path, sl_dir / "colab_symlink.json")
+                store0_real = os.path.realpath(str(store0_path))
+                if store0_real.startswith("/private/var/"):
+                    var_alias = "/var/" + store0_real[len("/private/var/") :]
+                else:
+                    var_alias = str(store0_path)
+                ps_alias_line = f"  PID  PPID     ELAPSED COMMAND\n99991     1       01:23 colab --config {var_alias} sessions\n"
+
+                evict_invocations = 0
+                base_od = cm.OrderedDict
+
+                class _TrackedOrderedDict(base_od):
+                    def popitem(self, last=True):
+                        nonlocal evict_invocations
+                        evict_invocations += 1
+                        return super().popitem(last=last)
+
+                # Sanity-verify direct `OrderedDict.popitem` interception catches popitem + reinsert
+                _probe_od = _TrackedOrderedDict([("a", 1)])
+                _ = _probe_od.popitem(last=False)
+                self.assertEqual(evict_invocations, 1)
+                evict_invocations = 0
+
+                expected_nd_eps = {f"ep-nd-{s_k}" for s_k in range(64)}
+                with mock.patch.object(cm, "OrderedDict", _TrackedOrderedDict), mock.patch.object(
+                    cm, "_MAX_SESSION_STORES", 64
+                ):
+                    alias_mon = ColabMonitor(
+                        cli_dir=str(st_cli),
+                        colab_dir=str(st_colab),
+                        cache_path=str(st_sub / "alias_cache.json"),
+                        ledger_path=str(st_sub / "alias_ledger.jsonl"),
+                        enable_cloud_probe=False,
+                        colab_run_state_dir=str(st_sub / "state"),
+                    )
+                    parsed_ps = alias_mon._scan_host_processes(ps_override=ps_alias_line)
+                    self.assertIn(var_alias, parsed_ps["config_paths"])
+
+                    alias_cold = alias_mon.collect(
+                        threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override=ps_alias_line
+                    )
+                    self.assertEqual({v["endpoint"] for v in alias_cold["active_vms"]}, expected_nd_eps)
+                    scandir_invocations = 0
+                    decode_invocations = 0
+                    evict_invocations = 0
+                    alias_h1 = alias_mon.collect(
+                        threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 1, ps_override=ps_alias_line
+                    )
+                    alias_h2 = alias_mon.collect(
+                        threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 2, ps_override=ps_alias_line
+                    )
+                    self.assertEqual({v["endpoint"] for v in alias_h1["active_vms"]}, expected_nd_eps)
+                    self.assertEqual({v["endpoint"] for v in alias_h2["active_vms"]}, expected_nd_eps)
+                    self.assertEqual(scandir_invocations, 0)
+                    self.assertEqual(decode_invocations, 0)
+                    self.assertEqual(evict_invocations, 0)
+
+                    # Late-alias `brain_cid` backfill at exact capacity (64) AND overflow (66 > 64), across BOTH
+                    # external `--config` symlink AND default `sessions.json` hard link, even when >65,536 unrelated
+                    # `.txt` entries precede the ownership-bearing alias at raw enumeration position >= 65,537:
+                    bf_sub = wc_root / "late_backfill"
+                    bf_cli = bf_sub / "cli"
+                    true_cid = "99999999-0000-4000-8000-000000000999"
+                    decoy_cid = "11111111-0000-4000-8000-000000000111"
+                    for bf_k in range(65):
+                        bf_d = bf_cli / "brain" / f"40000000-0000-4000-8000-{bf_k:012d}" / "scratch"
+                        bf_d.mkdir(parents=True)
+                        (bf_d / "colab_sessions.json").write_text(
+                            json.dumps({f"fill-{bf_k}": {"name": f"fill-{bf_k}", "endpoint": f"ep-fill-{bf_k}", "accelerator": "T4", "variant": "GPU"}})
+                        )
+                    late_scr = bf_cli / "brain" / true_cid / "scratch"
+                    late_scr.mkdir(parents=True)
+                    # Create 75,000 unrelated `.txt` entries and select a `colab_late_alias_<k>.json` name whose
+                    # physical filesystem hash/enumeration order sits at raw `os.scandir` position >= 65,537
+                    late_scr_str = str(late_scr)
+                    creat_flags = os.O_CREAT | os.O_WRONLY
+                    for noise_i in range(75000):
+                        os.close(os.open(os.path.join(late_scr_str, f"noise_{noise_i:05d}.txt"), creat_flags, 0o600))
+                    chosen_alias_name = ""
+                    for probe_k in range(256):
+                        cand_nm = f"colab_late_alias_{probe_k:03d}.json"
+                        cand_p = os.path.join(late_scr_str, cand_nm)
+                        os.close(os.open(cand_p, creat_flags, 0o600))
+                        with real_scandir(late_scr_str) as probe_it:
+                            pos_k = next(
+                                idx_e for idx_e, d_e in enumerate(probe_it, start=1) if d_e.name == cand_nm
+                            )
+                        os.unlink(cand_p)
+                        if pos_k >= 65537:
+                            chosen_alias_name = cand_nm
+                            break
+                    self.assertTrue(chosen_alias_name, "Failed to locate physical directory slot >= 65,537")
+
+                    bf_threads = [
+                        {
+                            "id": true_cid,
+                            "title": "unrelated-research-chat",
+                            "provider": "vertex",
+                            "first_active_epoch": now - 600,
+                            "last_active_epoch": now,
+                        },
+                        {
+                            "id": decoy_cid,
+                            "title": "target-gpu",
+                            "provider": "aistudio",
+                            "first_active_epoch": now - 600,
+                            "last_active_epoch": now,
+                        },
+                    ]
+                    for alias_kind in ("config_symlink", "default_hardlink"):
+                        ak_colab = bf_sub / f"colab_{alias_kind}"
+                        ak_colab.mkdir(parents=True, exist_ok=True)
+                        alias_leaf = late_scr / chosen_alias_name
+                        if alias_leaf.exists() or alias_leaf.is_symlink():
+                            alias_leaf.unlink()
+                        if alias_kind == "config_symlink":
+                            ext_cfg = bf_sub / "ext_colab_cfg.json"
+                            ext_cfg.write_text(
+                                json.dumps({"target-gpu": {"name": "target-gpu", "endpoint": "ep-target", "accelerator": "T4", "variant": "GPU"}})
+                            )
+                            os.symlink(ext_cfg, alias_leaf)
+                            ps_bf = f"  PID  PPID     ELAPSED COMMAND\n99992     1       02:10 colab --config {ext_cfg} sessions\n"
+                        else:
+                            def_store = ak_colab / "sessions.json"
+                            def_store.write_text(
+                                json.dumps({"target-gpu": {"name": "target-gpu", "endpoint": "ep-target", "accelerator": "T4", "variant": "GPU"}})
+                            )
+                            os.link(def_store, alias_leaf)
+                            ps_bf = "  PID  PPID     ELAPSED COMMAND\n"
+
+                        with real_scandir(late_scr_str) as chk_it:
+                            raw_pos = next(
+                                idx_e
+                                for idx_e, d_e in enumerate(chk_it, start=1)
+                                if d_e.name == chosen_alias_name
+                            )
+                        self.assertGreaterEqual(raw_pos, 65537)
+
+                        for cap_test in (64, 66):
+                            with mock.patch.object(cm, "_MAX_SESSION_STORES", cap_test):
+                                bf_mon = ColabMonitor(
+                                    cli_dir=str(bf_cli),
+                                    colab_dir=str(ak_colab),
+                                    cache_path=str(bf_sub / f"c_{alias_kind}_{cap_test}.json"),
+                                    ledger_path=str(bf_sub / f"l_{alias_kind}_{cap_test}.jsonl"),
+                                    enable_cloud_probe=False,
+                                    colab_run_state_dir=str(bf_sub / "state"),
+                                )
+                                if alias_kind == "config_symlink":
+                                    self.assertIn(str(ext_cfg), bf_mon._scan_host_processes(ps_override=ps_bf)["config_paths"])
+                                expected_bf_eps = {"ep-target"} | {f"ep-fill-{k}" for k in range(cap_test - 1)}
+                                bf_cold = bf_mon.collect(
+                                    threads=bf_threads, find_root_fn=None, window_seconds=0, now_sec=now, ps_override=ps_bf
+                                )
+                                self.assertEqual({v["endpoint"] for v in bf_cold["active_vms"]}, expected_bf_eps)
+                                target_vm = next(v for v in bf_cold["active_vms"] if v["endpoint"] == "ep-target")
+                                self.assertEqual(target_vm["thread_id"], true_cid)
+                                self.assertEqual(target_vm["thread_provider"], "vertex")
+                                self.assertEqual(bf_cold["ccu"]["by_provider"]["vertex"]["burn_rate_hourly"], 1.32)
+                                self.assertEqual(bf_cold["ccu"]["by_provider"]["aistudio"]["burn_rate_hourly"], 0.0)
+                                scandir_invocations = 0
+                                decode_invocations = 0
+                                evict_invocations = 0
+                                bf_h1 = bf_mon.collect(
+                                    threads=bf_threads, find_root_fn=None, window_seconds=0, now_sec=now + 1, ps_override=ps_bf
+                                )
+                                bf_h2 = bf_mon.collect(
+                                    threads=bf_threads, find_root_fn=None, window_seconds=0, now_sec=now + 2, ps_override=ps_bf
+                                )
+                                self.assertEqual(scandir_invocations, 0)
+                                self.assertEqual(decode_invocations, 0)
+                                self.assertEqual(evict_invocations, 0)
+                                for bf_h in (bf_h1, bf_h2):
+                                    self.assertEqual({v["endpoint"] for v in bf_h["active_vms"]}, expected_bf_eps)
+                                    t_vm = next(v for v in bf_h["active_vms"] if v["endpoint"] == "ep-target")
+                                    self.assertEqual(t_vm["thread_id"], true_cid)
+                                    self.assertEqual(t_vm["thread_provider"], "vertex")
+                                    self.assertEqual(bf_h["ccu"]["by_provider"]["vertex"]["burn_rate_hourly"], 1.32)
+                                    self.assertEqual(bf_h["ccu"]["by_provider"]["aistudio"]["burn_rate_hourly"], 0.0)
+
+                # (3) Same-size, same-mtime atomic inode replacement of both history/*.jsonl and runs_history.jsonl
+                hi_sub = wc_root / "hist_inode"
+                hi_colab = hi_sub / "colab"
+                hi_hist_dir = hi_colab / "history"
+                hi_state = hi_sub / "state"
+                hi_hist_dir.mkdir(parents=True)
+                hi_state.mkdir(parents=True)
+                hi_hfile = hi_hist_dir / "h-gpu.jsonl"
+                hi_rfile = hi_state / "runs_history.jsonl"
+                hi_ts_1 = datetime.fromtimestamp(now - 3600, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                hi_ts_2 = datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                h_line_1 = json.dumps({"timestamp": hi_ts_1, "event_type": "session_created", "endpoint": "gpu-1", "accelerator": "T4", "variant": "GPU"}) + "\n"
+                h_line_2 = json.dumps({"timestamp": hi_ts_2, "event_type": "session_created", "endpoint": "gpu-2", "accelerator": "T4", "variant": "GPU"}) + "\n"
+                self.assertEqual(len(h_line_1), len(h_line_2))
+                r_line_1 = json.dumps({"session": "h-gpu", "run_id": "past-1", "phase": "COMPLETED", "exit_code": 0, "vm_released": True, "allocated_gpu": "T4", "started_epoch": now - 3600, "updated_epoch": now - 1800, "finished_epoch": now - 1800}) + "\n"
+                r_line_2 = json.dumps({"session": "h-gpu", "run_id": "past-2", "phase": "COMPLETED", "exit_code": 0, "vm_released": True, "allocated_gpu": "T4", "started_epoch": now - 3600, "updated_epoch": now - 1800, "finished_epoch": now - 1800}) + "\n"
+                self.assertEqual(len(r_line_1), len(r_line_2))
+                hi_hfile.write_text(h_line_1)
+                hi_rfile.write_text(r_line_1)
+                (hi_colab / "sessions.json").write_text(
+                    json.dumps({"h-gpu": {"name": "h-gpu", "endpoint": "gpu-1", "accelerator": "T4", "variant": "GPU"}})
+                )
+                hi_mon = ColabMonitor(
+                    cli_dir=str(hi_sub / "cli"),
+                    colab_dir=str(hi_colab),
+                    cache_path=str(hi_sub / "cache.json"),
+                    ledger_path=str(hi_sub / "ledger.jsonl"),
+                    enable_cloud_probe=False,
+                    colab_run_state_dir=str(hi_state),
+                )
+                hi_before = hi_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                self.assertEqual(hi_before["active_vms"][0]["uptime_sec"], 3600)
+                self.assertEqual([j["run_id"] for j in hi_before["agent_jobs_all"]], ["", "past-1"])
+
+                hst_orig = os.lstat(hi_hfile)
+                rst_orig = os.lstat(hi_rfile)
+                hi_htmp = hi_hist_dir / "h-gpu.tmp"
+                hi_htmp.write_text(h_line_2)
+                os.utime(hi_htmp, ns=(hst_orig.st_atime_ns, hst_orig.st_mtime_ns))
+                hi_htmp.replace(hi_hfile)
+                hi_rtmp = hi_state / "runs_history.tmp"
+                hi_rtmp.write_text(r_line_2)
+                os.utime(hi_rtmp, ns=(rst_orig.st_atime_ns, rst_orig.st_mtime_ns))
+                hi_rtmp.replace(hi_rfile)
+                (hi_colab / "sessions.json").write_text(
+                    json.dumps({"h-gpu": {"name": "h-gpu", "endpoint": "gpu-2", "accelerator": "T4", "variant": "GPU"}})
+                )
+
+                hi_after = hi_mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                hi_fresh = ColabMonitor(
+                    cli_dir=str(hi_sub / "cli"),
+                    colab_dir=str(hi_colab),
+                    cache_path=str(hi_sub / "cache2.json"),
+                    ledger_path=str(hi_sub / "ledger2.jsonl"),
+                    enable_cloud_probe=False,
+                    colab_run_state_dir=str(hi_state),
+                ).collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                self.assertEqual(hi_after["active_vms"][0]["endpoint"], "gpu-2")
+                self.assertEqual(hi_after["active_vms"][0]["uptime_sec"], hi_fresh["active_vms"][0]["uptime_sec"])
+                self.assertEqual(hi_after["active_vms"][0]["est_ccu_burned"], hi_fresh["active_vms"][0]["est_ccu_burned"])
+                self.assertEqual([j["run_id"] for j in hi_after["agent_jobs_all"]], ["", "past-2"])
+                self.assertEqual([j["run_id"] for j in hi_after["agent_jobs_all"]], [j["run_id"] for j in hi_fresh["agent_jobs_all"]])
+
+            # MEDIUM-06: `SUCCEEDED_HELD_WARM` without `endpoint` matches `vm_by_name` (1 lifecycle row + VM tasks preserved)
+            (state / f"{session}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        run_id="own-r4",
+                        endpoint="",
+                        phase="SUCCEEDED_HELD_WARM",
+                        vm_released=False,
+                        local_out=str(owner_out),
+                        allocated_gpu="T4",
+                        started_epoch=now - 60,
+                        updated_epoch=now - 2,
+                        updated_utc=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+            warm_snap = mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+            self.assertEqual(len(warm_snap["agent_jobs_all"]), 1)
+            warm_tasks_by_id = {t["run_id"]: t["phase"] for t in warm_snap["active_vms"][0]["tasks"]}
+            self.assertEqual(warm_tasks_by_id[c_huge], "running")
+
+            # HIGH-03 after owner release: incomplete manifests become `lost` (never `done`), valid manifest stays `done`
+            (root / "sessions.json").write_text("{}")
+            (state / f"{session}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        run_id="own-r4",
+                        phase="COMPLETED",
+                        exit_code=0,
+                        vm_released=True,
+                        local_out=str(owner_out),
+                        allocated_gpu="T4",
+                        started_epoch=now - 60,
+                        updated_epoch=now,
+                        finished_epoch=now,
+                        updated_utc=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+            rel_snap = mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 2, ps_override="")
+            rel_map = {t["run_id"]: t["phase"] for t in rel_snap["agent_jobs_all"][0]["tasks"]}
+            self.assertEqual(rel_map[c_inc1], "lost")
+            self.assertEqual(rel_map[c_inc2], "lost")
+            self.assertEqual(rel_map[c_ok], "done")
+
+            # LOW-03: Alternate `source_dir` state root attaches parallel children from that alternate directory
+            alt_state = root / "alt_state"
+            (alt_state / "parallel" / "alt-gpu").mkdir(parents=True)
+            alt_child = "alt_c1"
+            alt_out = root / "alt_exp" / alt_child
+            alt_out.mkdir(parents=True)
+            alt_id = dict(session="alt-gpu", owner="alt-own", run_id=alt_child)
+            (alt_out / "parallel_run.json").write_text(json.dumps(alt_id))
+            (alt_out / "progress.json").write_text(json.dumps({"step": 11}))
+            (alt_state / "parallel" / "alt-gpu" / f"{alt_child}.json").write_text(
+                json.dumps(dict(alt_id, local_out=str(alt_out), started_epoch=now - 15, sync="drive"))
+            )
+            (alt_state / "runs_history.jsonl").write_text(
+                json.dumps(
+                    dict(
+                        session="alt-gpu",
+                        run_id="alt-own",
+                        phase="RUNNING",
+                        allocated_gpu="T4",
+                        started_epoch=now - 30,
+                        updated_epoch=now - 3,
+                    )
+                )
+                + "\n"
+            )
+            with mock.patch.object(
+                mon,
+                "_scan_colab_run_states",
+                return_value={
+                    "alt-gpu": mon._normalize_colab_run_record(
+                        {"session": "alt-gpu", "run_id": "alt-own", "phase": "RUNNING", "allocated_gpu": "T4", "started_epoch": now - 30, "updated_epoch": now - 3},
+                        default_session="alt-gpu",
+                        source_dir=str(alt_state),
+                        fallback_mtime=now - 3,
+                        is_latest_for_session=True,
+                    )
+                },
+            ):
+                (root / "sessions.json").write_text(
+                    json.dumps({"alt-gpu": dict(name="alt-gpu", endpoint="ep-alt", accelerator="T4", variant="GPU")})
+                )
+                alt_snap = mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+                self.assertEqual([t["run_id"] for t in alt_snap["active_vms"][0]["tasks"]], ["alt-own", alt_child])
+
+            # LOW-02: Mobile truncation preserves trailing warning tasks and emits truncation metadata
+            many_tasks = [{"role": "owner", "run_id": "own", "name": "owner", "phase": "running", "step": 1, "sync": "drive", "updated_epoch": now}]
+            for i in range(1, 35):
+                many_tasks.append({"role": "parallel", "run_id": f"p{i}", "name": f"p{i}", "phase": "running", "step": i, "sync": "drive", "updated_epoch": now})
+            many_tasks.append({"role": "parallel", "run_id": "p35_fail", "name": "tail-fail", "phase": "failed", "step": 35, "sync": "error", "updated_epoch": now})
+            compacted = MobileGateway._compact_colab_payload(
+                {"active_vms": [{"name": "g1", "tasks": many_tasks}], "agent_jobs": [{"session": "g1", "tasks": many_tasks}]},
+                jobs_limit=10,
+            )
+            for holder in (compacted["active_vms"][0], compacted["agent_jobs"][0]):
+                self.assertEqual(len(holder["tasks"]), 32)
+                self.assertEqual(holder["tasks_total_count"], 36)
+                self.assertTrue(holder["tasks_truncated"])
+                self.assertEqual(holder["tasks_warn_count"], 1)
+                self.assertIn("p35_fail", [t["run_id"] for t in holder["tasks"]])
+
     def test_checkpoint_sync_is_not_experiment_completion(self) -> None:
         def job(lines, hb=None, **fields):
             record = dict(session="training", run_id="this-run", phase="RUNNING", substep="executing",

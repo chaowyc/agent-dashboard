@@ -396,6 +396,9 @@ Returns a compact, secret-redacted fleet overview covering Pending Approvals, Aw
             { "role": "owner", "run_id": "...", "phase": "running", "name": "baseline", "step": 37, "sync": "drive", "updated_epoch": 1796420000 },
             { "role": "parallel", "run_id": "...", "phase": "running", "name": "ablation", "step": 12, "sync": "drive", "updated_epoch": 1796420000 }
           ],
+          "tasks_total_count": 2,
+          "tasks_truncated": false,
+          "tasks_warn_count": 0,
           "stages": [ ... ]
         }
       ],

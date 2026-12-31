@@ -104,16 +104,20 @@ export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
     const parts = [];
     if (fleet.grabbing_count) parts.push(`${fleet.grabbing_count} 抢卡排队`);
     if (fleet.bootstrapping_count) parts.push(`${fleet.bootstrapping_count} 启动中`);
+    const liveJobsForTasks = (colab.agent_jobs_all || colab.agent_jobs || []).filter((j) => Boolean(j.is_live));
+    const taskHolders = liveJobsForTasks.length ? liveJobsForTasks : (colab.active_vms || []);
+    const parallelRunning = taskHolders.reduce(
+      (count, item) => count + (item.tasks || []).filter((t) => t.role === "parallel" && t.phase === "running").length,
+      0
+    );
     if (fleet.running_count) {
-      const liveRunningJobs = (colab.agent_jobs_all || colab.agent_jobs || []).filter(
-        (j) => Boolean(j.is_live) && j.overall_state === "running"
+      parts.push(
+        parallelRunning
+          ? `${fleet.running_count} 台运行 · ${fleet.running_count + parallelRunning} 个任务`
+          : `${fleet.running_count} 实验中`
       );
-      const taskHolders = liveRunningJobs.length ? liveRunningJobs : (colab.active_vms || []);
-      const parallel = taskHolders.reduce(
-        (count, item) => count + (item.tasks || []).filter((t) => t.role === "parallel" && t.phase === "running").length,
-        0
-      );
-      parts.push(parallel ? `${fleet.running_count} 台运行 · ${fleet.running_count + parallel} 个任务` : `${fleet.running_count} 实验中`);
+    } else if (parallelRunning > 0) {
+      parts.push(`${parallelRunning} 个并行任务运行中`);
     }
     if (fleet.teardown_count) parts.push(`${fleet.teardown_count} 终态收尾`);
     if (fleet.warm_hold_count) parts.push(`${fleet.warm_hold_count} 暖保留`);
