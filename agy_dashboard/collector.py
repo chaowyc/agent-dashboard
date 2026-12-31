@@ -317,6 +317,7 @@ class AgyTokenCollector:
         away_config_path: str | None = None,
         enable_away_mode: bool | None = None,
         away_power_probe_fn: Any = None,
+        enable_quota_probe: bool = True,
     ) -> None:
         home = os.path.expanduser("~")
         default_cli_dir = os.path.join(home, ".gemini", "antigravity-cli")
@@ -374,7 +375,11 @@ class AgyTokenCollector:
             codex_dir = os.path.join(self.cli_dir, "_isolated_codex")
         if dsh_dir is None and is_custom_cli_dir:
             dsh_dir = os.path.join(self.cli_dir, "_isolated_dsh")
-        self.codex_collector = CodexCollector(codex_dir=codex_dir, cache_path=codex_cache_path)
+        self.codex_collector = CodexCollector(
+            codex_dir=codex_dir,
+            cache_path=codex_cache_path,
+            enable_rpc_quota=bool(enable_quota_probe),
+        )
         self.deepseek_collector = DeepSeekCollector(
             dsh_dir=dsh_dir,
             zstd_bin=zstd_bin,
@@ -991,6 +996,7 @@ class AgyTokenCollector:
                 self.codex_collector.collect,
                 window=win_key,
                 now_epoch=now_sec,
+                refresh_quota=refresh_quota,
             )
             fut_dsh = pool.submit(
                 self.deepseek_collector.collect,
@@ -1009,8 +1015,14 @@ class AgyTokenCollector:
             )
             remote_control_info = fut_rc.result()
             feishu_bridge_info = fut_fb.result()
-            codex_info = fut_codex.result()
-            deepseek_info = fut_dsh.result()
+            try:
+                codex_info = fut_codex.result()
+            except Exception:
+                codex_info = CodexCollector._empty_payload(win_key, now_sec)
+            try:
+                deepseek_info = fut_dsh.result()
+            except Exception:
+                deepseek_info = DeepSeekCollector._empty_payload(win_key, now_sec)
             raw_quota = fut_quota.result()
 
         win_seconds = agy["win_seconds"]

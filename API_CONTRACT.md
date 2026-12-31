@@ -398,12 +398,65 @@ Returns a compact, secret-redacted fleet overview covering Pending Approvals, Aw
       "subscription": { "root_thread_count": 4, "active_terminal_count": 1, "est_cost_usd": 12.3, ... },
       "vertex": { "summary": { ... } },
       "aistudio": { "summary": { ... }, "config": { "status": "standby" } },
-      "codex": { "available": true, "summary": { ... }, "sessions": [ ... ], "sessions_total_count": 3 },
+      "codex": {
+        "available": true,
+        "model_provider": "openai",
+        "default_model": "gpt-6.3-astra",
+        "ps_running_processes": 1,
+        "quota": {
+          "available": true,
+          "source": "rollout_jsonl",
+          "observed_at": 1798684782,
+          "plan_type": "pro",
+          "plan_label": "ChatGPT Pro",
+          "is_official_provider": true,
+          "rate_limit_reached": false,
+          "rate_limit_reached_type": "",
+          "credits": { "has_credits": false, "unlimited": false, "balance": "0" },
+          "buckets": [
+            {
+              "limit_id": "codex",
+              "is_main_pool": true,
+              "slot": "primary",
+              "window": "weekly",
+              "window_minutes": 10080,
+              "label": "周限额 (Weekly 7d)",
+              "used_percent": 22.0,
+              "remaining_percent": 78.0,
+              "used_fraction": 0.22,
+              "remaining_fraction": 0.78,
+              "recorded_used_percent": 22.0,
+              "recorded_remaining_percent": 78.0,
+              "bucket_limit_reached": false,
+              "resets_at": 1799245048,
+              "reset_time": "2027-01-06T14:17:28Z",
+              "reset_in_sec": 559747,
+              "is_stale_reset": false,
+              "observed_at": 1798684782,
+              "estimate": { "status": "calibrated", "used": { ... }, "total": { ... }, "remaining": { ... }, "per_1pct": { ... } }
+            }
+          ],
+          "primary_estimate": { ... },
+          "secondary_estimate": null
+        },
+        "summary": { ... },
+        "sessions": [ ... ],
+        "sessions_total_count": 3
+      },
       "deepseek": { "available": true, "is_peak_now": false, "summary": { ... }, "sessions": [ ... ], "sessions_total_count": 2 }
     },
     "projects": [ ... ]
   }
   ```
+
+  **Codex Quota (`codex.quota` / `channels.codex.quota`) Semantics & Provenance Rules**:
+  - **Source precedence**: `app_server_rpc` (non-blocking 30s TTL cached `account/rateLimits/read` when `is_official_provider` is `true` and `--no-quota` is not set) > confirmed `official` rollout JSONL (`model_provider == "openai"`) > `unknown` provider rollout fallback. Explicit third-party relay rollouts (`model_provider` not `"openai"`) are strictly excluded from both `rate_limits` merging and 100% pool capacity calibration.
+  - **Nullable & Credits-only states**:
+    - When `is_stale_reset` is `true` (`now_epoch >= resets_at` and no post-reset `token_count` has been observed yet), `used_percent`, `remaining_percent`, `used_fraction`, and `remaining_fraction` are `null` (`estimate.status == "quota_stale"`) so clients display `"awaiting sync"` rather than claiming a confirmed 100% balance; prior-cycle figures remain in `recorded_used_percent` / `recorded_remaining_percent`.
+    - Credits-only accounts (`buckets: []`, `credits.unlimited: true` or `credits.has_credits: true`) return `available: true` with `primary_estimate: null` and `secondary_estimate: null`.
+  - **100% Pool Capacity Calibration**:
+    - Applied solely to the main subscription pool (`limit_id == "codex"`, `is_main_pool: true`) when unrounded `used_fraction >= 0.01` (`>= 1%`) and at least `3` confirmed `openai`-provider steps fall within `[window_start_ms, observed_at_ms]` (with same-millisecond file line-order tie-breaking; fork-replayed ancestor prefixes are deduplicated by exact `(ep_ms, model, tot_sig, deltas)` identity, and steps after `observed_at_ms` are tracked separately in `used.post_snapshot_*` until a fresh `rate_limits` percentage arrives).
+    - `est_cost_usd` represents **public API list-price equivalent value** (reference valuation of tokens processed, with GPT-6 `>272K` long-context `2x/1.5x` tiering), distinct from fixed ChatGPT monthly subscription billing.
 
 ### `POST /api/mobile/fleet/action`
 Executes fleet-level daemon or Away Mode control actions remotely over Tailscale/LAN, invalidates server stats cache, emits SSE `control.changed`, and immediately broadcasts `fleet.update` to subscribed mobile WebSocket clients.

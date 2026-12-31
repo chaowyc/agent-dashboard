@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import time
+import unicodedata
 from datetime import datetime
 from typing import Any
 
@@ -71,6 +73,40 @@ def make_bar(frac: float, width: int = 16, invert_warn: bool = False) -> str:
     return f"{color}{bar_str}{RESET}"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _vis_len(text: str) -> int:
+    plain = _ANSI_RE.sub("", text or "")
+    width = 0
+    for ch in plain:
+        width += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return width
+
+
+def _wrap_ansi_parts(parts: list[str], max_width: int, sep: str = "  ", indent: str = "") -> list[str]:
+    if not parts:
+        return []
+    out_lines: list[str] = []
+    curr: list[str] = []
+    curr_w = 0
+    sep_w = _vis_len(sep)
+    ind_w = _vis_len(indent)
+    cap_w = max(16, int(max_width or 120) - ind_w)
+    for part in parts:
+        pw = _vis_len(part)
+        if curr and (curr_w + sep_w + pw) > cap_w:
+            out_lines.append(indent + sep.join(curr))
+            curr = [part]
+            curr_w = pw
+        else:
+            curr.append(part)
+            curr_w = pw if len(curr) == 1 else (curr_w + sep_w + pw)
+    if curr:
+        out_lines.append(indent + sep.join(curr))
+    return out_lines
+
+
 def render_cli_report(
     payload: dict[str, Any],
     limit: int = 20,
@@ -79,45 +115,94 @@ def render_cli_report(
 ) -> str:
     lines: list[str] = []
     term_w = shutil.get_terminal_size((120, 40)).columns
-    now_sec = payload["generated_at"]
-    win = payload["window"]
-    summary = payload["summary"]
-    quota = payload["quota"]
+    now_sec = int(payload.get("generated_at") or time.time())
+    win = str(payload.get("window") or "5h")
+    elapsed_ms = payload.get("elapsed_ms", 0)
+    summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else {}
 
     ts_str = datetime.fromtimestamp(now_sec).strftime("%Y-%m-%d %H:%M:%S")
     lines.append(
         f"{BOLD}{CYAN}⚡ Agent 资源看板 (Agent Resource Dashboard){RESET}  "
         f"{DIM}Window:{RESET} {BOLD}{win.upper()}{RESET}  "
-        f"{DIM}Updated:{RESET} {ts_str} ({payload['elapsed_ms']}ms)"
+        f"{DIM}Updated:{RESET} {ts_str} ({elapsed_ms}ms)"
     )
     lines.append("─" * min(term_w, 118))
 
     # Quota section
-    if quota.get("available") and quota.get("groups"):
+    cdx_top = payload.get("codex") or {}
+    cdx_q = (cdx_top.get("quota") or {}) if isinstance(cdx_top, dict) else {}
+    has_agy_q = bool(quota.get("available") and quota.get("groups"))
+    has_cdx_q = bool(
+        cdx_q.get("available")
+        and cdx_q.get("is_official_provider", True)
+        and (cdx_q.get("buckets") or (cdx_q.get("credits") or {}).get("unlimited"))
+    )
+    if has_agy_q or has_cdx_q:
         q_parts: list[str] = []
-        cap_parts: list[str] = []
-        for grp in quota["groups"]:
-            gname = "Gemini" if "Gemini" in grp.get("name", "") else "Claude/GPT"
-            for b in grp.get("buckets", []):
-                rem = float(b.get("remaining_fraction", 0.0))
-                w_label = "5h" if b.get("window") == "5h" else "Weekly"
-                bar = make_bar(rem, width=10, invert_warn=True)
-                q_parts.append(f"{BOLD}{gname} {w_label}:{RESET} {bar} {rem * 100:4.0f}% left")
-                est = b.get("estimate") or {}
-                tot_est = est.get("total")
-                if w_label == "Weekly" and isinstance(tot_est, dict):
-                    rem_est = est.get("remaining") or {}
-                    cap_parts.append(
-                        f"{BOLD}{gname} 100% Weekly:{RESET} ≈{MAGENTA}{fmt_tok(tot_est.get('weighted', 0))}{RESET} eq "
-                        f"/ {fmt_tok(tot_est.get('gross_tokens', 0))} gross "
-                        f"/ {fmt_tok(tot_est.get('billable_tokens', 0))} uncached+out "
-                        f"({GREEN}~${float(tot_est.get('est_cost_usd', 0)):.0f}{RESET}, "
-                        f"rem ≈{fmt_tok(rem_est.get('gross_tokens', 0))})"
+        cap_seg_groups: list[list[str]] = []
+        bar_w = 6 if term_w < 60 else 10
+        if has_agy_q:
+            for grp in quota.get("groups") or []:
+                gname = "Gemini" if "Gemini" in grp.get("name", "") else "Claude/GPT"
+                for b in grp.get("buckets", []):
+                    rem = float(b.get("remaining_fraction", 0.0) or 0.0)
+                    w_label = "5h" if b.get("window") == "5h" else "Weekly"
+                    bar = make_bar(rem, width=bar_w, invert_warn=True)
+                    q_parts.append(f"{BOLD}{gname} {w_label}:{RESET} {bar} {rem * 100:4.0f}% left")
+                    est = b.get("estimate") or {}
+                    tot_est = est.get("total")
+                    if w_label == "Weekly" and isinstance(tot_est, dict):
+                        rem_est = est.get("remaining") or {}
+                        cap_seg_groups.append(
+                            [
+                                f"{BOLD}{gname} 100% Weekly:{RESET} ≈{MAGENTA}{fmt_tok(tot_est.get('weighted', 0))}{RESET} eq",
+                                f"{fmt_tok(tot_est.get('gross_tokens', 0))} gross",
+                                f"{fmt_tok(tot_est.get('billable_tokens', 0))} billable",
+                                f"{GREEN}~${float(tot_est.get('est_cost_usd', 0)):.0f}{RESET}",
+                                f"rem ≈{fmt_tok(rem_est.get('gross_tokens', 0))}",
+                            ]
+                        )
+        if has_cdx_q:
+            plan_raw = str(cdx_q.get("plan_type") or "")
+            plan_tag = "" if plan_raw in ("", "custom") else plan_raw.upper()
+            plan_s = f" {plan_tag}" if plan_tag else ""
+            cdx_buckets = cdx_q.get("buckets") or []
+            main_cb = [b for b in cdx_buckets if b.get("is_main_pool", True)] or cdx_buckets
+            if main_cb:
+                for cb in main_cb:
+                    w_short = (
+                        "5h"
+                        if cb.get("window") == "5h"
+                        else ("Weekly" if cb.get("window") == "weekly" else str(cb.get("window") or "Quota"))
                     )
-        lines.append("  ".join(q_parts[:4]))
-        if cap_parts:
-            for cp in cap_parts:
-                lines.append("  " + cp)
+                    if cb.get("is_stale_reset") or cb.get("remaining_fraction") is None:
+                        q_parts.append(
+                            f"{BOLD}Codex{plan_s} {w_short}:{RESET} {YELLOW}awaiting sync{RESET}"
+                        )
+                    else:
+                        rem = float(cb.get("remaining_fraction") or 0.0)
+                        bar = make_bar(rem, width=bar_w, invert_warn=True)
+                        q_parts.append(f"{BOLD}Codex{plan_s} {w_short}:{RESET} {bar} {rem * 100:4.0f}% left")
+            elif (cdx_q.get("credits") or {}).get("unlimited"):
+                q_parts.append(f"{BOLD}Codex{plan_s}:{RESET} {GREEN}Unlimited Credits{RESET}")
+            p_est = cdx_q.get("primary_estimate") or {}
+            p_tot = p_est.get("total")
+            if isinstance(p_tot, dict):
+                p_rem = p_est.get("remaining") or {}
+                pw_short = "5h" if p_est.get("window") == "5h" else "Weekly"
+                cap_seg_groups.append(
+                    [
+                        f"{BOLD}Codex{plan_s} 100% {pw_short}:{RESET} ≈{MAGENTA}{fmt_tok(p_tot.get('weighted', 0))}{RESET} eq",
+                        f"{fmt_tok(p_tot.get('gross_tokens', 0))} gross",
+                        f"{fmt_tok(p_tot.get('billable_tokens', 0))} billable",
+                        f"{GREEN}~${float(p_tot.get('est_cost_usd', 0)):.0f}{RESET}",
+                        f"rem ≈{fmt_tok(p_rem.get('gross_tokens', 0))}",
+                    ]
+                )
+        lines.extend(_wrap_ansi_parts(q_parts, term_w))
+        for segs in cap_seg_groups:
+            lines.extend(_wrap_ansi_parts(segs, term_w, sep=" / ", indent="  "))
         lines.append("─" * min(term_w, 118))
 
     # Colab GPU & CCU section
@@ -220,13 +305,13 @@ def render_cli_report(
     sub_win_usd = float(summary.get("est_cost_usd") or 0.0)
     sub_all_usd = float(summary.get("all_est_cost_usd") or sub_win_usd)
     lines.append(
-        f"{BOLD}Active Terminals:{RESET} {GREEN}{summary['active_terminal_count']}{RESET}/{summary['root_thread_count']}   "
-        f"{BOLD}Subagent Runs:{RESET} {summary['total_subagent_runs']}   "
-        f"{BOLD}Weighted Eq:{RESET} {MAGENTA}{fmt_tok(summary['weighted_tokens'])}{RESET}   "
-        f"{BOLD}Uncached In:{RESET} {YELLOW}{fmt_tok(summary['in_tokens'])}{RESET}   "
-        f"{BOLD}Cache Read:{RESET} {fmt_tok(summary['cache_tokens'])} ({summary['cache_hit_rate']*100:.0f}%)   "
-        f"{BOLD}Output:{RESET} {CYAN}{fmt_tok(summary['out_tokens'])}{RESET}   "
-        f"{BOLD}Calls:{RESET} {summary['calls']}   "
+        f"{BOLD}Active Terminals:{RESET} {GREEN}{summary.get('active_terminal_count', 0)}{RESET}/{summary.get('root_thread_count', 0)}   "
+        f"{BOLD}Subagent Runs:{RESET} {summary.get('total_subagent_runs', 0)}   "
+        f"{BOLD}Weighted Eq:{RESET} {MAGENTA}{fmt_tok(summary.get('weighted_tokens', 0))}{RESET}   "
+        f"{BOLD}Uncached In:{RESET} {YELLOW}{fmt_tok(summary.get('in_tokens', 0))}{RESET}   "
+        f"{BOLD}Cache Read:{RESET} {fmt_tok(summary.get('cache_tokens', 0))} ({float(summary.get('cache_hit_rate') or 0.0)*100:.0f}%)   "
+        f"{BOLD}Output:{RESET} {CYAN}{fmt_tok(summary.get('out_tokens', 0))}{RESET}   "
+        f"{BOLD}Calls:{RESET} {summary.get('calls', 0)}   "
         f"{BOLD}Sub API Equiv:{RESET} {GREEN}~${sub_win_usd:.2f}{RESET} {DIM}(≈HK${round(sub_win_usd * hkd_rate):,} | All: ~${sub_all_usd:.2f} ≈HK${round(sub_all_usd * hkd_rate):,}){RESET}"
     )
 
@@ -283,9 +368,26 @@ def render_cli_report(
     if cdx.get("available") or cdx_s.get("all_calls"):
         cdx_usd = float(cdx_s.get("est_cost_usd") or 0.0)
         cdx_all_usd = float(cdx_s.get("all_est_cost_usd") or 0.0)
+        cq = cdx.get("quota") or {}
+        cq_tag = ""
+        if cq.get("available"):
+            cq_buckets = cq.get("buckets") or []
+            main_b_list = [b for b in cq_buckets if b.get("is_main_pool", True)] or cq_buckets
+            p_raw = str(cq.get("plan_type") or "")
+            ptag = "" if p_raw in ("", "custom") else p_raw.upper()
+            if main_b_list:
+                b0 = main_b_list[0]
+                if b0.get("is_stale_reset") or b0.get("remaining_percent") is None:
+                    cq_tag = f"   {BOLD}Quota:{RESET} {YELLOW}{(ptag + ' ') if ptag else ''}awaiting sync{RESET}"
+                else:
+                    rem_p = float(b0.get("remaining_percent") or 0.0)
+                    col_q = RED if rem_p < 25 else (YELLOW if rem_p < 45 else GREEN)
+                    cq_tag = f"   {BOLD}Quota:{RESET} {col_q}{(ptag + ' ') if ptag else ''}{rem_p:.1f}% left{RESET}"
+            elif (cq.get("credits") or {}).get("unlimited"):
+                cq_tag = f"   {BOLD}Quota:{RESET} {GREEN}{(ptag + ' ') if ptag else ''}Unlimited{RESET}"
         lines.append(
             f"{BOLD}{MAGENTA}🤖 Codex ({cdx.get('model_provider') or 'local'}):{RESET} "
-            f"{GREEN if cdx_s.get('active_terminal_count') else DIM}{cdx_s.get('active_terminal_count', 0)}{RESET}/{cdx_s.get('root_thread_count', 0)} active   "
+            f"{GREEN if cdx_s.get('active_terminal_count') else DIM}{cdx_s.get('active_terminal_count', 0)}{RESET}/{cdx_s.get('root_thread_count', 0)} active{cq_tag}   "
             f"{BOLD}{win.upper()} API Equiv:{RESET} ~${cdx_usd:.2f} {DIM}(All: ~${cdx_all_usd:.2f}){RESET}   "
             f"{BOLD}In:{RESET} {fmt_tok(cdx_s.get('in_tokens', 0))}   "
             f"{BOLD}Cache:{RESET} {fmt_tok(cdx_s.get('cache_tokens', 0))}   "
@@ -349,9 +451,9 @@ def render_cli_report(
     lines.append(f"{BOLD}{header}{RESET}")
     lines.append("─" * min(term_w, 118))
 
-    threads = payload["threads"]
+    threads = list(payload.get("threads") or [])
     if active_only:
-        threads = [t for t in threads if t["is_active"]]
+        threads = [t for t in threads if t.get("is_active")]
 
     shown = threads[:limit] if limit > 0 else threads
     for t in shown:
@@ -400,10 +502,11 @@ def render_cli_report(
                 )
 
     lines.append("─" * min(term_w, 118))
-    if payload["models"]:
+    models_list = payload.get("models") or []
+    if models_list:
         m_parts = [
             f"{m['model']}: {BOLD}{m['share']*100:.1f}%{RESET} ({fmt_tok(m['weighted'])})"
-            for m in payload["models"][:5]
+            for m in models_list[:5]
         ]
         lines.append(f"{DIM}Top Models:{RESET} " + "  |  ".join(m_parts))
 

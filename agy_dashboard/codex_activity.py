@@ -100,3 +100,52 @@ def probe_codex(home):
     except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
         pass
     return snapshot
+
+
+def read_codex_rate_limits_rpc(home, timeout: float = 0.35):
+    """Best-effort bounded RPC read of `account/rateLimits/read` outside critical thread probing."""
+    try:
+        path = Path(home) / "app-server-control/app-server-control.sock"
+        info = path.stat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return None
+        cap = max(0.05, min(float(timeout or 0.35), 0.8))
+        with socket.socket(socket.AF_UNIX) as sock:
+            deadline = time.monotonic() + cap
+            sock.settimeout(cap)
+            sock.connect(str(path))
+            _handshake(sock)
+            seq = 0
+
+            def rpc(method, params):
+                nonlocal seq
+                seq += 1
+                _send(sock, OP_TEXT, json.dumps(dict(id=seq, method=method, params=params)).encode())
+                frames = 0
+                while time.monotonic() < deadline and frames < 16:
+                    frames += 1
+                    sock.settimeout(min(cap, max(0.001, deadline - time.monotonic())))
+                    fin, opcode, raw = read_ws_frame(sock)
+                    if opcode == OP_PING:
+                        _send(sock, OP_PONG, raw)
+                        continue
+                    if opcode != OP_TEXT or not fin:
+                        raise ValueError("unsupported RPC frame")
+                    msg = json.loads(raw)
+                    if msg.get("id") == seq and "method" not in msg:
+                        return msg.get("result")
+                raise TimeoutError
+
+            if not rpc(
+                "initialize",
+                {
+                    "clientInfo": {"name": "agy_dashboard", "version": "1"},
+                    "capabilities": {"experimentalApi": True},
+                },
+            ):
+                return None
+            _send(sock, OP_TEXT, b'{"method":"initialized","params":{}}')
+            rl = rpc("account/rateLimits/read", {})
+            return rl if isinstance(rl, dict) else None
+    except (OSError, EOFError, ValueError, KeyError, TypeError, AttributeError):
+        return None

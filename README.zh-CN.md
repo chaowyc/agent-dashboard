@@ -49,7 +49,7 @@
 | `/#token` | **Antigravity** | 订阅主终端与 L1–L5 子代理树、双配额池进度条、100% 容量反推、待审批实时告警 |
 | `/#vertex` | **Vertex AI** | Step 级剥离 `authMethod=adc` 调用并按公开单价核算 GCP USD 费用 |
 | `/#aistudio` | **AI Studio** | 隔离 `gemini_api_key` / `gemini-api:*` 流量，支持 Paid / Free Tier 切换与非敏感配置就绪检测 |
-| `/#codex` | **Codex** | 增量解析 `~/.codex` 会话与 `state_5.sqlite`，防 Fork 累计基线虚高、汇总子代理树 |
+| `/#codex` | **Codex** | 官方 ChatGPT Pro/Plus `rate_limits` 订阅配额进度条与 100% 总容量反推（严格隔离第三方中转流量）、增量解析 `~/.codex` 与 `state_5.sqlite`、防 Fork 历史重放虚高与子代理树 |
 | `/#deepseek` | **DeepSeek** | 解析 `~/.dsh` `.jsonl` / `.jsonl.zstd`，按北京时间工作日峰谷电价式费率核算 CNY & USD |
 | `/#colab` | **Colab GPU** | 在线 GPU 实时遥测、CCU 账本与单价校准、`colab-run` 6 阶段生命周期卡片 |
 | `/#projects` | **项目总账** | 按工作区目录跨 5 大模型渠道 + Colab CCU 合并统计，支持一键跳回对应会话详情 |

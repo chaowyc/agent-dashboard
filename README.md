@@ -49,7 +49,7 @@ Built entirely on the **Python 3.9+ standard library** and **vanilla ES Modules 
 | `/#token` | **Antigravity** | Consumer subscription threads, L1–L5 subagent trees, 5h/weekly quota bars, 100% capacity estimation, pending tool approvals |
 | `/#vertex` | **Vertex AI** | Step-level `authMethod=adc` separation and GCP Vertex AI USD cost breakdown |
 | `/#aistudio` | **AI Studio** | `gemini_api_key` / `gemini-api:*` isolation, Paid vs. Free Tier toggle, redacted `settings.json` readiness check |
-| `/#codex` | **Codex** | Incremental `~/.codex` rollout & `state_5.sqlite` analytics, fork-baseline deduplication, subagent trees |
+| `/#codex` | **Codex** | Official ChatGPT Pro/Plus `rate_limits` quota bars & 100% pool capacity calibration (strictly isolated from third-party relays), incremental `~/.codex` rollout & `state_5.sqlite` analytics, fork-replay deduplication, subagent trees |
 | `/#deepseek` | **DeepSeek** | `~/.dsh` `.jsonl` / `.jsonl.zstd` analytics with Beijing-time peak/off-peak CNY & USD pricing |
 | `/#colab` | **Colab GPU** | Live VM hardware telemetry, CCU burn/runway ledger, 6-stage `colab-run` lifecycle pipeline |
 | `/#projects` | **Projects** | 5-channel workspace rollup (Subscription + Vertex + AI Studio + Codex + DeepSeek + Colab CCU) with cross-tab jump |

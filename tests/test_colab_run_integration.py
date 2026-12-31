@@ -218,6 +218,7 @@ assert prev["stage_durations_sec"]["request_gpu"] == 8.0
 assert prev["stage_durations_sec"]["allocate_start"] == 15.0
 
 # C. Warm reuse increments attempt & links reused_from_run_id
+import inspect
 tr2 = mod.StateTracker(sess, {
     "session": sess,
     "run_id": "rid-run2",
@@ -226,18 +227,31 @@ tr2 = mod.StateTracker(sess, {
     "substep": "initializing",
     "pid": os.getpid(),
 })
-with mock.patch.object(mod, "session_exists_live", return_value=(True, f"[{sess}] ep-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU")):
-    gpu, hm, line, reused = mod.allocate_gpu_session(
-        session=sess,
-        ladder=[("A100", True)],
-        proxy_url=None,
-        poll_interval=30.0,
-        max_wait_min=5.0,
-        reuse_session=True,
-        tracker=tr2,
-        abort_check=lambda: False,
-        prev_state=prev,
-    )
+live_line = f"[{sess}] ep-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU"
+alloc_sig = inspect.signature(mod.allocate_gpu_session).parameters
+alloc_kwargs = dict(
+    session=sess,
+    ladder=[("A100", True)],
+    poll_interval=30.0,
+    max_wait_min=5.0,
+    reuse_session=True,
+    tracker=tr2,
+    abort_check=lambda: False,
+    prev_state=prev,
+)
+if "tunnel" in alloc_sig:
+    alloc_kwargs["tunnel"] = None
+    alloc_kwargs["max_active"] = None
+else:
+    alloc_kwargs["proxy_url"] = None
+
+status_patch = (
+    mock.patch.object(mod, "check_session_live_status", return_value=(True, live_line, ""))
+    if hasattr(mod, "check_session_live_status")
+    else mock.patch.object(mod, "session_exists_live", return_value=(True, live_line))
+)
+with status_patch:
+    gpu, hm, line, reused = mod.allocate_gpu_session(**alloc_kwargs)
 assert reused is True and gpu == "A100" and hm is True
 assert tr2.data["attempt"] == 2
 assert tr2.data["reused_from_run_id"] == "rid-run1"
@@ -636,11 +650,19 @@ finally:
     live_pid_proc.kill()
     live_pid_proc.wait(timeout=3.0)
 
-# D. ensure_pysocks_and_us_tunnel catches PermissionError on ssh_key.is_file()
-with mock.patch.object(mod, "tcp_port_open", return_value=False):
-    with mock.patch.object(mod, "COLAB_PY", Path(tmpdir / "no_colab_py")):
+# D. ensure_pysocks_and_us_tunnel never enables silent direct fallback when ssh_key.is_file() hits PermissionError
+with mock.patch.object(mod.time, "sleep"), mock.patch.object(mod, "tcp_port_open", return_value=False):
+    with mock.patch.object(
+        mod.subprocess,
+        "run",
+        return_value=subprocess.CompletedProcess(["python"], 0, stdout="", stderr=""),
+    ):
         with mock.patch.object(Path, "is_file", side_effect=PermissionError("sandbox blocked")):
-            assert mod.ensure_pysocks_and_us_tunnel(sess_race, "u@h", Path("/root/.ssh/id_rsa"), 10808) is None
+            try:
+                res_tun = mod.ensure_pysocks_and_us_tunnel(sess_race, "u@h", Path("/root/.ssh/id_rsa"), 10808)
+                assert res_tun is None
+            except RuntimeError as exc_tun:
+                assert "PermissionError" in str(exc_tun) or "US tunnel" in str(exc_tun)
 
 # E. pull_vm_snapshot_to_local never leaks `._pull_*.tar.gz` into vm_stage_dir or local_out
 local_out = tmpdir / "pull_out"

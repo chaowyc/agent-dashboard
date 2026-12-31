@@ -1291,31 +1291,256 @@ export function renderCodexModels(models) {
     .join("");
 }
 
+function safeNum(val, fallback = 0) {
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function safeInt(val, fallback = 0) {
+  return Math.trunc(safeNum(val, fallback));
+}
+
 export function renderCodex(cdx, nowSec, winKey) {
   const s = cdx.summary || {};
   const threads = cdx.threads || [];
   const dbArch = cdx.archived_db_only || {};
+  const q = cdx.quota || {};
+  const qBuckets = Array.isArray(q.buckets) ? q.buckets : [];
+  const planBadgeText = q.plan_label || (q.plan_type && q.plan_type !== "custom" ? String(q.plan_type).toUpperCase() : "OpenAI");
 
   const metaEl = document.getElementById("cdx-meta");
   if (metaEl) {
-    metaEl.textContent = cdx.available
-      ? `Provider: ${cdx.model_provider || "SSCT"} · 默认模型: ${cdx.default_model || "—"} · ${s.root_thread_count || 0} 个主会话 / ${s.total_subagent_runs || 0} 个子代理`
-      : "未检测到 ~/.codex 本地会话日志";
+    if (!cdx.available) {
+      metaEl.textContent = "未检测到 ~/.codex 本地会话日志";
+    } else {
+      const qSyncStr =
+        q.available && q.observed_at
+          ? `${planBadgeText} · 配额采集于 ${fmtAgo(q.observed_at, nowSec)} · `
+          : "";
+      metaEl.textContent = `${qSyncStr}Provider: ${cdx.model_provider || "openai"} · 默认模型: ${cdx.default_model || "—"} · ${safeInt(s.root_thread_count)} 个主会话 / ${safeInt(s.total_subagent_runs)} 个子代理`;
+    }
+  }
+
+  const quotaGridEl = document.getElementById("cdx-quota-grid");
+  const capGridEl = document.getElementById("cdx-capacity-grid");
+
+  if (quotaGridEl) {
+    if (q.available && qBuckets.length > 0) {
+      const cardsHtml = qBuckets.map((b) => {
+        const isStale = Boolean(b.is_stale_reset || b.remaining_fraction == null || b.remaining_percent == null);
+        const rem = isStale ? 0 : Math.max(0, Math.min(1, safeNum(b.remaining_fraction, 0)));
+        const remPct = (rem * 100).toFixed(1);
+        const usedPct = safeNum(b.used_percent, (1 - rem) * 100).toFixed(1);
+        const barColor = isStale
+          ? "var(--amber)"
+          : rem < 0.25
+          ? "var(--red)"
+          : rem < 0.45
+          ? "var(--amber)"
+          : "var(--green)";
+        const est = b.estimate || null;
+        const limitReached = Boolean(b.bucket_limit_reached || (b.is_main_pool !== false && q.rate_limit_reached));
+        const staleTag =
+          !q.is_official_provider
+            ? ` <span style="font-size:10.5px;color:var(--amber)">(历史官方快照)</span>`
+            : limitReached && !isStale
+            ? ` <span style="font-size:10.5px;color:var(--red)">(触发限流)</span>`
+            : "";
+
+        let pctRightHtml = `<div class="quota-pct" style="color:${barColor}">${remPct}% <span style="font-size:11px;font-weight:400;color:var(--text-muted)">剩余</span></div>`;
+        let barWidthPct = remPct;
+        let leftFoot = `已用 ${usedPct}%`;
+        let rightFoot = b.reset_time ? fmtResetCountdown(b.reset_time) : "未激活窗口";
+        if (b.resets_at && !isStale) {
+          rightFoot += ` (${fmtDateTimeShort(b.resets_at)})`;
+        }
+        if (isStale) {
+          pctRightHtml = `<div class="quota-pct" style="color:var(--amber);font-size:13px">已重置 · 待刷新</div>`;
+          barWidthPct = "0.0";
+          leftFoot = `上周期末已用 ${safeNum(b.recorded_used_percent).toFixed(1)}%`;
+          rightFoot = "重置时间已过 · 待新调用同步余量";
+        }
+
+        let capHintHtml = "";
+        if (est && est.total) {
+          capHintHtml = `<div class="quota-cap-hint">
+            <span>100% ≈ ${fmtTok(est.total.gross_tokens)} 总 (${fmtTok(est.total.weighted)} 等效 · ~$${safeNum(est.total.est_cost_usd).toFixed(0)})</span>
+            <span>余量 ≈ ${fmtTok(est.remaining.gross_tokens)} (~$${safeNum(est.remaining.est_cost_usd).toFixed(0)})</span>
+          </div>`;
+        } else if (isStale) {
+          capHintHtml = `<div class="quota-cap-hint">
+            <span>配额重置时间已过</span>
+            <span>发起一次官方 Codex 调用后自动刷新快照</span>
+          </div>`;
+        } else if (est && est.status === "sublimit_unattributed") {
+          capHintHtml = `<div class="quota-cap-hint">
+            <span>子模型专项独立限额</span>
+            <span>不与主订阅池混合反推容量</span>
+          </div>`;
+        } else if (est && est.status === "idle") {
+          capHintHtml = `<div class="quota-cap-hint">
+            <span>当前周期已用 &lt;1% (满额待机)</span>
+            <span>累计 ≥1% 且 ≥3 步调用后自动反推 100% 容量</span>
+          </div>`;
+        } else if (q.credits && (q.credits.unlimited || q.credits.has_credits)) {
+          const crDesc = q.credits.unlimited
+            ? "Credits: Unlimited"
+            : `Credits 余额: ${q.credits.balance || "已启用"}`;
+          capHintHtml = `<div class="quota-cap-hint"><span>${escHtml(crDesc)}</span></div>`;
+        }
+
+        return `
+          <div class="quota-card">
+            <div class="quota-card-top">
+              <div class="quota-title"><span class="pool-tag pool-codex">${escHtml(planBadgeText)}</span> ${escHtml(b.label || "订阅限额")}${staleTag}</div>
+              ${pctRightHtml}
+            </div>
+            <div class="quota-bar-track">
+              <div class="quota-bar-fill" style="width:${barWidthPct}%;background:${barColor}"></div>
+            </div>
+            <div class="quota-foot">
+              <span>${escHtml(leftFoot)}</span>
+              <span>${escHtml(rightFoot)}</span>
+            </div>
+            ${capHintHtml}
+          </div>
+        `;
+      });
+      quotaGridEl.hidden = false;
+      quotaGridEl.innerHTML = cardsHtml.join("");
+    } else if (q.available && q.credits && (q.credits.unlimited || q.credits.has_credits)) {
+      const crText = q.credits.unlimited
+        ? "无限制点数 (Unlimited Credits)"
+        : `Credits 余额: ${q.credits.balance || "可用"}`;
+      quotaGridEl.hidden = false;
+      quotaGridEl.innerHTML = `
+        <div class="quota-card">
+          <div class="quota-card-top">
+            <div class="quota-title"><span class="pool-tag pool-codex">${escHtml(planBadgeText)}</span> 账户额度状态</div>
+            <div class="quota-pct" style="color:var(--green)">${escHtml(crText)}</div>
+          </div>
+        </div>
+      `;
+    } else {
+      const isOfficial = q.is_official_provider !== false;
+      const hintMsg = isOfficial
+        ? "尚未在本地 ~/.codex/sessions 日志中检测到 OpenAI 订阅 rate_limits 快照；使用官方登录发起一次 Codex 对话后将自动采集并显示剩余配额。"
+        : `当前默认 Provider 为第三方自定义接口 (${cdx.model_provider || "custom"})，不返回 ChatGPT 订阅 rate_limits 配额；切换至官方 OpenAI 登录调用后将自动显示剩余百分比。`;
+      quotaGridEl.hidden = false;
+      quotaGridEl.innerHTML = `<div class="quota-card" style="grid-column: 1 / -1; color: var(--text-muted);">${escHtml(hintMsg)}</div>`;
+    }
+  }
+
+  if (capGridEl) {
+    const pEst = q.available ? q.primary_estimate : null;
+    const sEst = q.available ? q.secondary_estimate : null;
+    if (!pEst) {
+      capGridEl.hidden = true;
+      capGridEl.innerHTML = "";
+    } else {
+      const isWeekly = pEst.window === "weekly";
+      const winShort = isWeekly ? "周" : pEst.window === "5h" ? "5h " : "周期";
+      const usedCalls = safeInt(pEst.used && pEst.used.calls);
+      let pillText = "等待样本";
+      let pillCls = "";
+      if (pEst.status === "calibrated") {
+        pillText = `完整${winShort}实测校准 (${usedCalls}步)`;
+        pillCls = "is-calibrated";
+      } else if (pEst.status === "partial_window") {
+        pillText = `部分周期本地样本校准 (自 ${fmtDateTimeShort(pEst.earliest_openai_epoch)})`;
+        pillCls = "is-partial";
+      } else if (pEst.status === "quota_stale") {
+        pillText = "配额重置点已过 · 待新调用刷新";
+        pillCls = "is-warn";
+      } else if (pEst.status === "idle") {
+        pillText = `本周期 <1% 已用 (满额待机)`;
+      } else if (pEst.status === "insufficient_samples") {
+        pillText = `本周期样本不足 (${usedCalls}步)`;
+        pillCls = "is-warn";
+      }
+
+      let metricsHtml = "";
+      if (pEst.total) {
+        metricsHtml = `
+          <div class="cap-metrics">
+            <div class="cap-metric-box">
+              <div class="cap-metric-k">100% ${escHtml(winShort)}配额总量 (总吞吐)</div>
+              <div class="cap-metric-v">${fmtTok(pEst.total.gross_tokens)}</div>
+              <div class="cap-metric-sub">计费(未缓存+出) ${fmtTok(pEst.total.billable_tokens)} · 等效 ${fmtTok(pEst.total.weighted)}</div>
+            </div>
+            <div class="cap-metric-box">
+              <div class="cap-metric-k">当前剩余可用 (${(safeNum(pEst.remaining_fraction) * 100).toFixed(1)}%)</div>
+              <div class="cap-metric-v" style="color:var(--green)">${fmtTok(pEst.remaining.gross_tokens)}</div>
+              <div class="cap-metric-sub">计费 ${fmtTok(pEst.remaining.billable_tokens)} · 等效 ${fmtTok(pEst.remaining.weighted)}</div>
+            </div>
+            <div class="cap-metric-box">
+              <div class="cap-metric-k">100% ${escHtml(winShort)}配额 API 等值</div>
+              <div class="cap-metric-v" style="color:#34d399">~$${safeNum(pEst.total.est_cost_usd).toFixed(0)} <span style="font-size:11.5px;font-weight:500;color:var(--text-muted)">(${fmtHkd(pEst.total.est_cost_usd)})</span></div>
+              <div class="cap-metric-sub">每 1% ≈ ${fmtTok(pEst.per_1pct.gross_tokens)} 总 / ${fmtTok(pEst.per_1pct.weighted)} 等效 · ~$${safeNum(pEst.per_1pct.est_cost_usd).toFixed(2)}</div>
+            </div>
+          </div>
+        `;
+      } else {
+        const reasonMsg =
+          pEst.status === "quota_stale"
+            ? "上次记录的配额重置时间已过，发起一次新的官方 Codex 调用后即可同步新周期实际剩余比例。"
+            : pEst.status === "idle"
+            ? "本周期当前已用 <1%，产生 ≥1% 订阅消耗后再按百分比反推 100% 总量。"
+            : "当前周期内匹配到的已确认官方 OpenAI 订阅调用少于 3 步（已剔除第三方中转及未知来源会话），暂无法稳定外推 100% 总量。";
+        metricsHtml = `<div class="cap-metric-box" style="color:var(--text-muted);font-size:11.5px;">${escHtml(reasonMsg)}</div>`;
+      }
+
+      const footLines = [];
+      if (pEst.used && usedCalls > 0) {
+        footLines.push(
+          `<div>${escHtml(winShort)}周期截至快照已用 ${(safeNum(pEst.used_fraction) * 100).toFixed(1)}% (${usedCalls} 步官方订阅调用): 总 ${fmtTok(pEst.used.gross_tokens)} = 未缓存 ${fmtTok(pEst.used.in_tokens)} + 缓存读 ${fmtTok(pEst.used.cache_tokens)} + 输出 ${fmtTok(pEst.used.out_tokens)} (缓存命中 ${fmtPct(pEst.used.cache_hit_rate, 1)} · API 等值 ~$${safeNum(pEst.used.est_cost_usd).toFixed(2)})</div>`
+        );
+      }
+      const postCalls = safeInt(pEst.used && pEst.used.post_snapshot_calls);
+      if (postCalls > 0) {
+        footLines.push(
+          `<div style="color:var(--text-dim)">ⓘ 配额快照 (${fmtDateTimeShort(q.observed_at)}) 之后另有 ${postCalls} 步新增调用 (${fmtTok(pEst.used.post_snapshot_gross_tokens)}) 尚未刷新百分比分母，已保持历史校准容量不变。</div>`
+        );
+      }
+      if (sEst && sEst.total) {
+        const sName = sEst.window === "5h" ? "5h 滚动配额" : sEst.label || "次级窗口";
+        footLines.push(
+          `<div>${escHtml(sName)}推算: 100% ≈ ${fmtTok(sEst.total.gross_tokens)} 总 (${fmtTok(sEst.total.billable_tokens)} 计费 / ${fmtTok(sEst.total.weighted)} 等效, ~$${safeNum(sEst.total.est_cost_usd).toFixed(1)}) · 当前余量 ${(safeNum(sEst.remaining_fraction) * 100).toFixed(1)}% ≈ ${fmtTok(sEst.remaining.gross_tokens)}</div>`
+        );
+      }
+      if (pEst.status === "partial_window" && pEst.used && usedCalls > 0) {
+        footLines.push(
+          `<div style="color:var(--text-dim)">ⓘ 本周期始于 ${fmtDateTimeShort(pEst.window_start_epoch)}，本地最早 OpenAI 会话日志始于 ${fmtDateTimeShort(pEst.earliest_openai_epoch)}（已自动剔除第三方中转调用）；若早期另有云端或已清理调用，真实 100% 容量 ≥ 上述反推值。</div>`
+        );
+      }
+
+      capGridEl.hidden = false;
+      capGridEl.innerHTML = `
+        <div class="cap-card">
+          <div class="cap-head">
+            <div class="cap-title"><span class="pool-tag pool-codex">${escHtml(planBadgeText)}</span> <span>Codex 订阅配额 → Token 总容量与 API 等值换算</span></div>
+            <span class="cap-status-pill ${pillCls}">${escHtml(pillText)}</span>
+          </div>
+          ${metricsHtml}
+          ${footLines.length ? `<div class="cap-foot">${footLines.join("")}</div>` : ""}
+        </div>
+      `;
+    }
   }
 
   const infoEl = document.getElementById("cdx-info-grid");
   if (infoEl) {
-    const winUsd = Number(s.est_cost_usd || 0);
-    const allUsd = Number(s.all_est_cost_usd || 0);
+    const winUsd = safeNum(s.est_cost_usd);
+    const allUsd = safeNum(s.all_est_cost_usd);
     infoEl.innerHTML = `
       <div class="quota-card">
         <div class="quota-card-top">
           <div class="quota-title"><span class="pool-tag pool-codex">${escHtml(cdx.model_provider || "Codex")}</span> 默认配置与进程</div>
-          <div class="quota-pct" style="color:#a5b4fc">${s.active_terminal_count || 0} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">活跃 / ${s.root_thread_count || 0}</span></div>
+          <div class="quota-pct" style="color:#a5b4fc">${safeInt(s.active_terminal_count)} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">活跃 / ${safeInt(s.root_thread_count)}</span></div>
         </div>
         <div class="quota-foot" style="margin-top:8px">
           <span>默认模型: <code>${escHtml(cdx.default_model || "—")}</code></span>
-          <span>交互 CLI 进程: ${Number(cdx.ps_running_processes || 0)} · 子代理: ${s.total_subagent_runs || 0}</span>
+          <span>交互 CLI 进程: ${safeInt(cdx.ps_running_processes)} · 子代理: ${safeInt(s.total_subagent_runs)}</span>
         </div>
       </div>
       <div class="quota-card">
@@ -1325,17 +1550,17 @@ export function renderCodex(cdx, nowSec, winKey) {
         </div>
         <div class="quota-foot" style="margin-top:8px">
           <span>累计等值: ~$${allUsd.toFixed(2)} (${fmtHkd(allUsd)})</span>
-          <span>按 GPT-6.2/6.1/5.6 官方价 (&gt;272K 自动加价)</span>
+          <span>按 GPT-6.3/6.2/6.1/5.4 官方价 (&gt;272K 自动加价)</span>
         </div>
       </div>
       <div class="quota-card">
         <div class="quota-card-top">
           <div class="quota-title"><span class="pool-tag pool-codex">SQLite 滚存</span> 已清理历史目录</div>
-          <div class="quota-pct">${Number(dbArch.count || 0)} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">条 DB 摘要</span></div>
+          <div class="quota-pct">${safeInt(dbArch.count)} <span style="font-size:11px;font-weight:400;color:var(--text-muted)">条 DB 摘要</span></div>
         </div>
         <div class="quota-foot" style="margin-top:8px">
           <span>已清理 JSONL 合计: ${fmtTok(dbArch.total_tokens || 0)} Token</span>
-          <span>累计调用: ${Number(s.all_calls || 0).toLocaleString()} 步 (${fmtTok(s.all_gross_tokens || 0)})</span>
+          <span>累计调用: ${safeInt(s.all_calls).toLocaleString()} 步 (${fmtTok(s.all_gross_tokens || 0)})</span>
         </div>
       </div>
     `;

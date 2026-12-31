@@ -200,6 +200,7 @@ def main() -> None:
     collector = AgyTokenCollector(
         cli_dir=args.cli_dir,
         include_desktop=not args.no_desktop,
+        enable_quota_probe=not args.no_quota,
     )
 
     if args.json:

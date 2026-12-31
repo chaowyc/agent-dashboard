@@ -1673,6 +1673,7 @@ class MobileGateway:
                     "model_provider": redact_all_text(str(codex.get("model_provider") or "")),
                     "default_model": redact_all_text(str(codex.get("default_model") or "")),
                     "ps_running_processes": int(codex.get("ps_running_processes") or 0),
+                    "quota": _redact_mobile_value(dict(codex.get("quota") or {})),
                     "summary": _redact_mobile_value(dict(codex.get("summary") or {})),
                     "sessions": [
                         self._compact_external_session(t, provider="codex")

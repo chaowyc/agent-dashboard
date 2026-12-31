@@ -1912,13 +1912,13 @@ class CollectorTestCase(unittest.TestCase):
             pruned_uuid = "33333333-aaaa-bbbb-cccc-000000000003"
 
             with open(os.path.join(codex_dir, "config.toml"), "w", encoding="utf-8") as f:
-                f.write('model = "gpt-6.2-astra"\nmodel_provider = "SSCT"\n[mcp_servers.demo]\nurl = "x"\n')
+                f.write('model = "gpt-6.2-astra"\nmodel_provider = "example_relay"\n[mcp_servers.demo]\nurl = "x"\n')
             with open(os.path.join(codex_dir, "session_index.jsonl"), "w", encoding="utf-8") as f:
                 f.write(json.dumps({"id": root_uuid, "thread_name": "Codex Paper Kernel"}) + "\n")
 
             root_rollout = os.path.join(sess_sub, f"rollout-2026-12-04T10-00-00-{root_uuid}.jsonl")
             with open(root_rollout, "w", encoding="utf-8") as f:
-                f.write(json.dumps({"timestamp": "2026-12-04T11:00:00Z", "type": "session_meta", "payload": {"id": root_uuid, "cwd": "/Users/test/proj-cdx", "model_provider": "SSCT"}}) + "\n")
+                f.write(json.dumps({"timestamp": "2026-12-04T11:00:00Z", "type": "session_meta", "payload": {"id": root_uuid, "cwd": "/Users/test/proj-cdx", "model_provider": "example_relay"}}) + "\n")
                 f.write(json.dumps({"timestamp": "2026-12-04T11:00:01Z", "type": "turn_context", "payload": {"model": "gpt-6.2-astra", "cwd": "/Users/test/proj-cdx"}}) + "\n")
                 f.write(json.dumps({"timestamp": "2026-12-04T11:00:02Z", "type": "event_msg", "payload": {"type": "user_message", "message": "Inspect repo token sk-secret1234567890"}}) + "\n")
                 # Step 1: 100K input (90K cached -> 10K uncached), 1K output (incl. 400 reasoning)
@@ -2019,7 +2019,7 @@ class CollectorTestCase(unittest.TestCase):
             conn = sqlite3.connect(db_p)
             conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, model_provider TEXT, cwd TEXT, title TEXT, tokens_used INTEGER, archived INTEGER, model TEXT, first_user_message TEXT, agent_nickname TEXT, agent_path TEXT)")
             conn.execute("CREATE TABLE thread_spawn_edges (parent_thread_id TEXT, child_thread_id TEXT)")
-            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (pruned_uuid, "/missing/old.jsonl", now_ep - 86400, now_ep - 43200, "cli", "SSCT", "/Users/test/old", "Old Pruned Session", 999_999, 1, "gpt-5.4", "old", "", ""))
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (pruned_uuid, "/missing/old.jsonl", now_ep - 86400, now_ep - 43200, "cli", "example_relay", "/Users/test/old", "Old Pruned Session", 999_999, 1, "gpt-5.4", "old", "", ""))
             conn.execute("INSERT INTO thread_spawn_edges VALUES (?, ?)", (root_uuid, child_uuid))
             conn.commit()
             conn.close()
@@ -3765,6 +3765,1259 @@ class CollectorTestCase(unittest.TestCase):
             self.assertEqual(r2["vertex"]["summary"]["calls"], 2)
             self.assertEqual(r2["vertex"]["summary"]["quota_projects"], ["gcp-demo-proj"])
             self.assertEqual(r2["summary"]["calls"], 0)
+
+    def test_codex_quota_rate_limits_capacity_and_stale_reset(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            codex_dir = os.path.join(tmpdir, "codex")
+            sess_dir = os.path.join(codex_dir, "sessions", "2026", "12", "30")
+            os.makedirs(sess_dir, exist_ok=True)
+            cache_path = os.path.join(tmpdir, "codex_cache.json")
+
+            with open(os.path.join(codex_dir, "config.toml"), "w", encoding="utf-8") as f:
+                f.write('model_provider = "openai"\nmodel = "gpt-6.3-astra"\n')
+
+            now_ep = int(datetime(2026, 12, 30, 12, 0, 0, tzinfo=timezone.utc).timestamp())
+            reset_7d = now_ep + 5 * 86400  # 5 days left in 7-day cycle (started 2 days ago)
+
+            def iso(ep: int) -> str:
+                return datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+            # 1. Official OpenAI Pro session (3 steps with gpt-6.3-astra + windowless "premium" + info:null refresh)
+            oa_sid = "11111111-aaaa-4444-8888-000000000001"
+            oa_rollout = os.path.join(sess_dir, f"rollout-2026-12-30T10-00-00-{oa_sid}.jsonl")
+            with open(oa_rollout, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 3600),
+                    "type": "session_meta",
+                    "payload": {"id": oa_sid, "cwd": "/tmp/ws-pro", "model_provider": "openai"},
+                }) + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 3599),
+                    "type": "turn_context",
+                    "payload": {"model": "gpt-6.3-astra"},
+                }) + "\n")
+                for idx in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso(now_ep - 3600 + idx * 300),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {
+                                    "input_tokens": 50_000 * idx,
+                                    "cached_input_tokens": 40_000 * idx,
+                                    "output_tokens": 2_000 * idx,
+                                    "reasoning_output_tokens": 500 * idx,
+                                },
+                                "last_token_usage": {
+                                    "input_tokens": 50_000,
+                                    "cached_input_tokens": 40_000,
+                                    "output_tokens": 2_000,
+                                    "reasoning_output_tokens": 500,
+                                },
+                            },
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "primary": {"used_percent": 6.0 * idx, "window_minutes": 10080, "resets_at": reset_7d},
+                                "secondary": None,
+                                "credits": {"has_credits": False, "unlimited": False, "balance": "0"},
+                                "plan_type": "pro",
+                            },
+                        },
+                    }) + "\n")
+                # Windowless "premium" ping + info:null rate-limit update to 20.0% used (80.0% left)
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 300),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {"limit_id": "premium", "primary": None, "secondary": None, "plan_type": "pro"},
+                    },
+                }) + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 120),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": reset_7d},
+                            "secondary": None,
+                            "credits": {"has_credits": False, "unlimited": False, "balance": "sk-SyntheticLeakIgnored"},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+
+            # 2. Custom third-party relay session (example_relay) in same window — MUST be excluded from OpenAI pool capacity!
+            relay_sid = "22222222-bbbb-4444-8888-000000000002"
+            relay_rollout = os.path.join(sess_dir, f"rollout-2026-12-30T11-00-00-{relay_sid}.jsonl")
+            with open(relay_rollout, "w", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 1800),
+                    "type": "session_meta",
+                    "payload": {"id": relay_sid, "cwd": "/tmp/ws-relay", "model_provider": "example_relay"},
+                }) + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 1700),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 900_000, "cached_input_tokens": 100_000, "output_tokens": 50_000},
+                            "last_token_usage": {"input_tokens": 900_000, "cached_input_tokens": 100_000, "output_tokens": 50_000},
+                        },
+                    },
+                }) + "\n")
+
+            c1 = CodexCollector(codex_dir=codex_dir, cache_path=cache_path)
+            res1 = c1.collect(window="5h", now_epoch=now_ep)
+            q1 = res1["quota"]
+            self.assertTrue(q1["available"])
+            self.assertTrue(q1["is_official_provider"])
+            self.assertEqual(q1["plan_type"], "pro")
+            self.assertEqual(q1["plan_label"], "ChatGPT Pro")
+            # Non-numeric balance string must be sanitized to empty string
+            self.assertEqual(q1["credits"]["balance"], "")
+            self.assertEqual(len(q1["buckets"]), 1)
+            b0 = q1["buckets"][0]
+            self.assertEqual(b0["limit_id"], "codex")
+            self.assertEqual(b0["window"], "weekly")
+            self.assertAlmostEqual(b0["used_percent"], 20.0)
+            self.assertAlmostEqual(b0["remaining_percent"], 80.0)
+            self.assertFalse(b0["is_stale_reset"])
+
+            # Verify 100% capacity back-calculation uses ONLY the 3 OpenAI steps (3 * 52,000 = 156,000 gross -> / 0.20 = 780,000)
+            # gpt-6.3-astra per step: 10K uncached ($8/M=$0.08) + 40K cache ($0.4/M=$0.016) + 2K out ($40/M=$0.08) = $0.176 * 3 = $0.528 -> /0.20 = $2.64
+            est = q1["primary_estimate"]
+            assert est is not None
+            self.assertEqual(est["used"]["calls"], 3)
+            self.assertEqual(est["used"]["gross_tokens"], 156_000)
+            self.assertAlmostEqual(est["used"]["est_cost_usd"], 0.528, places=4)
+            self.assertEqual(est["total"]["gross_tokens"], 780_000)
+            self.assertEqual(est["remaining"]["gross_tokens"], 624_000)
+            self.assertAlmostEqual(est["total"]["est_cost_usd"], 2.64, places=2)
+
+            # Verify disk cache reload preserves quota & CLI report renders Codex PRO Weekly
+            c2 = CodexCollector(codex_dir=codex_dir, cache_path=cache_path)
+            res2 = c2.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(res2["quota"]["buckets"][0]["remaining_percent"], 80.0)
+            cli_txt = render_cli_report(
+                {
+                    "generated_at": now_ep,
+                    "window": "5h",
+                    "elapsed_ms": 2,
+                    "summary": {
+                        "active_terminal_count": 0,
+                        "root_thread_count": 0,
+                        "total_subagent_runs": 0,
+                        "weighted_tokens": 0,
+                        "in_tokens": 0,
+                        "cache_tokens": 0,
+                        "cache_hit_rate": 0.0,
+                        "out_tokens": 0,
+                        "calls": 0,
+                        "est_cost_usd": 0.0,
+                        "all_est_cost_usd": 0.0,
+                    },
+                    "quota": {"available": False, "groups": []},
+                    "codex": res2,
+                    "threads": [],
+                    "models": [],
+                }
+            )
+            self.assertIn("Codex PRO Weekly:", cli_txt)
+            self.assertIn("PRO 80.0% left", cli_txt)
+
+            # Advance clock past reset_7d -> stale reset marks remaining_percent=None & status="quota_stale"
+            res_stale = c2.collect(window="5h", now_epoch=reset_7d + 60)
+            b_stale = res_stale["quota"]["buckets"][0]
+            self.assertTrue(b_stale["is_stale_reset"])
+            self.assertIsNone(b_stale["remaining_percent"])
+            self.assertIsNone(b_stale["used_percent"])
+            self.assertEqual(b_stale["recorded_used_percent"], 20.0)
+            self.assertEqual(b_stale["recorded_remaining_percent"], 80.0)
+            self.assertEqual(b_stale["estimate"]["status"], "quota_stale")
+            cli_stale = render_cli_report({"summary": {}, "codex": res_stale})
+            self.assertIn("awaiting sync", cli_stale)
+            self.assertNotIn("100% left", cli_stale)
+
+            # Dual-window Plus (5h + 7d) with low remaining quota triggers diagnostic
+            with open(oa_rollout, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 10),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 96.0, "window_minutes": 300, "resets_at": now_ep + 3600},
+                            "secondary": {"used_percent": 45.0, "window_minutes": 10080, "resets_at": reset_7d},
+                            "plan_type": "plus",
+                        },
+                    },
+                }) + "\n")
+            res_plus = c2.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(res_plus["quota"]["plan_label"], "ChatGPT Plus")
+            self.assertEqual([b["window"] for b in res_plus["quota"]["buckets"]], ["5h", "weekly"])
+            self.assertEqual(res_plus["quota"]["buckets"][0]["remaining_percent"], 4.0)
+            self.assertEqual(res_plus["quota"]["buckets"][1]["remaining_percent"], 55.0)
+            self.assertTrue(any(d["kind"] == "codex_quota_critical" for d in res_plus["diagnostics"]))
+
+    def test_codex_quota_redteam_regression_matrix_and_live_http(self) -> None:
+        import threading
+        import urllib.request
+        from datetime import datetime, timezone
+        from unittest import mock
+        from agy_dashboard.external_collectors import (
+            _extract_codex_rpc_rate_limits,
+            _normalize_codex_rate_window,
+        )
+        from agy_dashboard.server import ThreadingHTTPServer, create_handler
+
+        now_ep = int(datetime(2026, 12, 31, 3, 0, 0, tzinfo=timezone.utc).timestamp())
+        reset_ep = now_ep + 5 * 86400
+
+        def iso(ep: int) -> str:
+            return datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        # 1. M-04 & B-02: Non-finite floats, negative window, negative pct, giant ints
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": "NaN", "window_minutes": 300}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": "inf", "window_minutes": 300}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": -4, "window_minutes": 300}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10, "window_minutes": -5}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10**400, "window_minutes": 300}))
+        self.assertIsNone(_normalize_codex_rate_window({"used_percent": 10, "window_minutes": 300, "resets_at": 10**30}))
+
+        # M-01 Case 4: RPC rateLimitsByLimitId takes precedence over legacy summary rateLimits
+        rpc_parsed = _extract_codex_rpc_rate_limits(
+            {
+                "rateLimitsByLimitId": {
+                    "codex": {"primary": {"usedPercent": 20.0, "windowDurationMins": 10080, "resetsAt": reset_ep}},
+                },
+                "rateLimits": {
+                    "limitId": "codex",
+                    "primary": {"usedPercent": 6.0, "windowDurationMins": 10080, "resetsAt": reset_ep},
+                },
+            },
+            now_ep,
+        )
+        self.assertAlmostEqual(rpc_parsed["codex"]["primary"]["used_percent"], 20.0)
+
+        # 2. H-02, H-03, H-04, H-05, M-01, M-02, M-04 (0.96% idle), M-05 (sublimit isolation)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            codex_dir = os.path.join(tmpdir, "codex")
+            sess_dir = os.path.join(codex_dir, "sessions", "2026", "12", "31")
+            arch_dir = os.path.join(codex_dir, "archived_sessions")
+            os.makedirs(sess_dir, exist_ok=True)
+            os.makedirs(arch_dir, exist_ok=True)
+            cache_p = os.path.join(tmpdir, "codex_cache.json")
+
+            # H-02: Session with missing model_provider must NOT flip to official when config.toml changes
+            unk_sid = "aaaaaaaa-0000-4000-8000-000000000010"
+            unk_p = os.path.join(sess_dir, f"rollout-2026-12-31T01-00-00-{unk_sid}.jsonl")
+            with open(unk_p, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso(now_ep - 3600), "type": "session_meta", "payload": {"id": unk_sid, "cwd": "/tmp/unk"}}) + "\n")
+                for i in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso(now_ep - 3600 + i * 60),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                        },
+                    }) + "\n")
+
+            # Official session with 4 steps (each 100 tokens = 400 tokens total) at 20% -> 100% = 2000
+            oa_sid = "bbbbbbbb-0000-4000-8000-000000000020"
+            oa_p = os.path.join(sess_dir, f"rollout-2026-12-31T01-30-00-{oa_sid}.jsonl")
+            snap_ep = now_ep - 1800
+            with open(oa_p, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso(now_ep - 2400), "type": "session_meta", "payload": {"id": oa_sid, "cwd": "/tmp/oa", "model_provider": "openai"}}) + "\n")
+                for i in range(1, 5):
+                    f.write(json.dumps({
+                        "timestamp": iso(now_ep - 2400 + i * 100),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                            "rate_limits": (
+                                {
+                                    "limit_id": "codex",
+                                    "primary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": reset_ep},
+                                    "plan_type": "pro",
+                                }
+                                if i == 4
+                                else None
+                            ),
+                        },
+                    }) + "\n")
+
+            # H-04: Forked session replaying 3 ancestor steps from oa_sid -> MUST NOT inflate capacity from 2000 to 3500!
+            fk_sid = "cccccccc-0000-4000-8000-000000000030"
+            fk_p = os.path.join(sess_dir, f"rollout-2026-12-31T01-40-00-{fk_sid}.jsonl")
+            with open(fk_p, "w", encoding="utf-8") as f:
+                # Replayed ancestor session_meta at line 1 without own session_meta yet
+                f.write(json.dumps({"timestamp": iso(now_ep - 2400), "type": "session_meta", "payload": {"id": oa_sid, "cwd": "/tmp/oa", "model_provider": "openai"}}) + "\n")
+                for i in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso(now_ep - 2400 + i * 100),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                        },
+                    }) + "\n")
+
+            # H-03: Third-party session carrying newer "codex" rate_limits (90% used) -> MUST be ignored!
+            tp_sid = "dddddddd-0000-4000-8000-000000000040"
+            tp_p = os.path.join(sess_dir, f"rollout-2026-12-31T02-50-00-{tp_sid}.jsonl")
+            with open(tp_p, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso(now_ep - 60), "type": "session_meta", "payload": {"id": tp_sid, "cwd": "/tmp/tp", "model_provider": "example_relay"}}) + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 30),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 90.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+
+            # M-01: Archived session at exact same timestamp as oa_sid step 4 (now_ep - 2000) with older 6% -> Active 20% MUST win!
+            arch_sid = "eeeeeeee-0000-4000-8000-000000000050"
+            arch_p = os.path.join(arch_dir, f"rollout-2026-12-31T01-35-00-{arch_sid}.jsonl")
+            with open(arch_p, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso(now_ep - 2400), "type": "session_meta", "payload": {"id": arch_sid, "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 2000),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 6.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+
+            with open(os.path.join(codex_dir, "config.toml"), "w", encoding="utf-8") as f:
+                f.write('model_provider = "example_relay"\nmodel = "gpt-6.3-astra"\n')
+            col_a = CodexCollector(codex_dir=codex_dir, cache_path=cache_p, enable_rpc_quota=False)
+            out_relay_cfg = col_a.collect(window="5h", now_epoch=now_ep)
+
+            with open(os.path.join(codex_dir, "config.toml"), "w", encoding="utf-8") as f:
+                f.write('model_provider = "openai"\nmodel = "gpt-6.3-astra"\n')
+            col_b = CodexCollector(codex_dir=codex_dir, cache_path=cache_p, enable_rpc_quota=False)
+            out_oa_cfg = col_b.collect(window="5h", now_epoch=now_ep)
+
+            # H-02: Official calibrated calls (4) and 100% gross capacity (2000) are identical regardless of config.toml!
+            est_a = out_relay_cfg["quota"]["primary_estimate"]
+            est_b = out_oa_cfg["quota"]["primary_estimate"]
+            self.assertEqual(est_a["used"]["calls"], 4)
+            self.assertEqual(est_b["used"]["calls"], 4)
+            self.assertEqual(est_b["used"]["excluded_unknown_provider_calls"], 3)
+            self.assertEqual(est_a["total"]["gross_tokens"], 2000)
+            self.assertEqual(est_b["total"]["gross_tokens"], 2000)
+            # H-03 & M-01: Active 20% beat archived 6% at same second, and third-party 90% was rejected
+            self.assertEqual(out_oa_cfg["quota"]["buckets"][0]["used_percent"], 20.0)
+
+            # H-05: Appending a newer step (+100 tokens) WITHOUT updating rate_limits must NOT drift 100% capacity from 2000 to 2500!
+            with open(oa_p, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 100),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 500, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                    },
+                }) + "\n")
+            out_h05 = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_h05["quota"]["primary_estimate"]["total"]["gross_tokens"], 2000)
+            self.assertEqual(out_h05["quota"]["primary_estimate"]["used"]["post_snapshot_calls"], 1)
+            self.assertEqual(out_h05["quota"]["primary_estimate"]["used"]["post_snapshot_gross_tokens"], 100)
+
+            # M-04 (0.96% < 1% threshold must stay "idle") & M-05 (submodel 100% limit must not pollute main pool)
+            with open(oa_p, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 50),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "submodel",
+                            "primary": {"used_percent": 100.0, "window_minutes": 300, "resets_at": reset_ep},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+            out_m05 = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertFalse(out_m05["quota"]["rate_limit_reached"])
+            sub_b = next(b for b in out_m05["quota"]["buckets"] if b["limit_id"] == "submodel")
+            self.assertEqual(sub_b["estimate"]["status"], "sublimit_unattributed")
+            self.assertIsNone(sub_b["estimate"]["total"])
+            self.assertTrue(sub_b["bucket_limit_reached"])
+
+            with open(oa_p, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 40),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 0.96, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+            out_096 = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_096["quota"]["primary_estimate"]["status"], "idle")
+            self.assertIsNone(out_096["quota"]["primary_estimate"]["total"])
+
+            # M-02 Repro 1 (partial split JSON write ending with inner '}') & Repro 2 (same-size file rewrite)
+            split_line = json.dumps({
+                "timestamp": iso(now_ep - 20),
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {"input_tokens": 600, "cached_input_tokens": 0, "output_tokens": 0},
+                        "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                    },
+                    "rate_limits": {
+                        "limit_id": "codex",
+                        "primary": {"used_percent": 25.0, "window_minutes": 10080, "resets_at": reset_ep},
+                        "plan_type": "pro",
+                    },
+                },
+            })
+            inner_brace_idx = split_line.index("}") + 1
+            part_a = split_line[:inner_brace_idx]
+            part_b = split_line[inner_brace_idx:] + "\n"
+            with open(oa_p, "ab") as fb:
+                fb.write(part_a.encode("utf-8"))
+            out_part = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_part["quota"]["buckets"][0]["used_percent"], 1.0)
+            with open(oa_p, "ab") as fb:
+                fb.write(part_b.encode("utf-8"))
+            out_joined = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_joined["quota"]["buckets"][0]["used_percent"], 25.0)
+
+            # M-02 Repro 2: Same-size in-place rewrite ("25.0" -> "40.0")
+            with open(oa_p, "rb") as rf_oa:
+                raw_oa_bytes = rf_oa.read()
+            rewritten_bytes = raw_oa_bytes.replace(b'"used_percent": 25.0', b'"used_percent": 40.0')
+            self.assertEqual(len(raw_oa_bytes), len(rewritten_bytes))
+            with open(oa_p, "wb") as fb:
+                fb.write(rewritten_bytes)
+            st_now = os.stat(oa_p)
+            os.utime(oa_p, ns=(st_now.st_atime_ns, st_now.st_mtime_ns + 1_000_000))
+            out_rewritten = col_b.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_rewritten["quota"]["buckets"][0]["used_percent"], 40.0)
+
+        # 3. M-03: 4098 rollouts exceeding 4096 LRU must NOT evict newest rate_limits from file #0000
+        with tempfile.TemporaryDirectory() as tmp_lru:
+            cdx_lru = os.path.join(tmp_lru, "codex")
+            s_lru = os.path.join(cdx_lru, "sessions")
+            os.makedirs(s_lru, exist_ok=True)
+            for idx in range(4098):
+                uid = f"00000000-0000-4000-8000-{idx:012d}"
+                fp_i = os.path.join(s_lru, f"r-{idx:04d}-{uid}.jsonl")
+                ts_i = iso(now_ep - 10) if idx == 0 else iso(now_ep - 3600)
+                pct_i = 60.0 if idx == 0 else 10.0
+                with open(fp_i, "w", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps({"timestamp": ts_i, "type": "session_meta", "payload": {"id": uid, "model_provider": "openai"}})
+                        + "\n"
+                        + json.dumps({
+                            "timestamp": ts_i,
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": None,
+                                "rate_limits": {
+                                    "limit_id": "codex",
+                                    "primary": {"used_percent": pct_i, "window_minutes": 10080, "resets_at": reset_ep},
+                                    "plan_type": "pro",
+                                },
+                            },
+                        })
+                        + "\n"
+                    )
+            col_lru = CodexCollector(codex_dir=cdx_lru, enable_rpc_quota=False)
+            out_lru = col_lru.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_lru["quota"]["buckets"][0]["used_percent"], 60.0)
+
+        # 4. B-01 (Credits-only), B-02 (10**30 / 10**400), H-01 (email & Feishu ID PII), M-01 (window -> null Unlimited Credits) over LIVE HTTP /api/stats & /api/mobile/overview!
+        with tempfile.TemporaryDirectory() as tmp_http:
+            cli_dir = os.path.join(tmp_http, "cli")
+            cdx_http = os.path.join(tmp_http, "codex")
+            s_http = os.path.join(cdx_http, "sessions")
+            os.makedirs(cli_dir, exist_ok=True)
+            os.makedirs(s_http, exist_ok=True)
+            cdx_cache_http = os.path.join(tmp_http, "codex_cache.json")
+
+            sid_h = "ffffffff-0000-4000-8000-000000000099"
+            p_h = os.path.join(s_http, f"rollout-2026-12-31T02-00-00-{sid_h}.jsonl")
+            fake_email = "sample@example.invalid"
+            fake_feishu = "ou_" + ("a1b2" * 5) + "test"  # synthetic marker 'test' for CI scanner, matches Feishu ID shape
+            with open(p_h, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso(now_ep - 500), "type": "session_meta", "payload": {"id": sid_h, "model_provider": "openai"}}) + "\n")
+                # Corrupt huge numbers (B-02)
+                f.write(
+                    '{"timestamp":"'
+                    + iso(now_ep - 400)
+                    + '","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"limit_id":"codex","primary":{"used_percent":1e400,"window_minutes":10080,"resets_at":1000000000000000000000000000000}}}}\n'
+                )
+                # Initial active window with PII in metadata (H-01)
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 300),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "limit_name": f"User {fake_email} {fake_feishu}",
+                            "primary": {"used_percent": 30.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": fake_email,
+                            "rate_limit_reached_type": fake_feishu,
+                        },
+                    },
+                }) + "\n")
+                # M-01 & B-01: Newer transition on same pool 'codex' clearing window (primary=None) & enabling Unlimited Credits!
+                f.write(json.dumps({
+                    "timestamp": iso(now_ep - 100),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "limit_name": f"{fake_email}",
+                            "primary": None,
+                            "secondary": None,
+                            "credits": {"has_credits": True, "unlimited": True, "balance": "0"},
+                            "plan_type": fake_feishu,
+                            "rate_limit_reached_type": fake_email,
+                        },
+                    },
+                }) + "\n")
+
+            agg = AgyTokenCollector(
+                cli_dir=cli_dir,
+                include_desktop=False,
+                enable_colab_cloud=False,
+                enable_quota_probe=False,
+                codex_dir=cdx_http,
+                codex_cache_path=cdx_cache_http,
+            )
+            agg.quota_fetcher._fetching = True
+            handler = create_handler(agg)
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            port = httpd.server_address[1]
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stats?window=5h", timeout=5) as r_st:
+                    self.assertEqual(r_st.status, 200)
+                    raw_stats = r_st.read().decode("utf-8")
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mobile/overview?window=5h", timeout=5) as r_ov:
+                    self.assertEqual(r_ov.status, 200)
+                    raw_ov = r_ov.read().decode("utf-8")
+
+                st_obj = json.loads(raw_stats)
+                ov_obj = json.loads(raw_ov)
+                cq_http = st_obj["codex"]["quota"]
+                self.assertTrue(cq_http["available"])
+                self.assertEqual(cq_http["buckets"], [])
+                self.assertTrue(cq_http["credits"]["unlimited"])
+                self.assertIsNone(cq_http["primary_estimate"])
+                self.assertTrue(ov_obj["channels"]["codex"]["quota"]["credits"]["unlimited"])
+
+                # H-01: Zero email or Feishu ID leaked into codex_cache.json, /api/stats, or /api/mobile/overview!
+                with open(cdx_cache_http, "r", encoding="utf-8") as cf_disk:
+                    raw_disk = cf_disk.read()
+                for blob in (raw_disk, raw_stats, raw_ov):
+                    self.assertNotIn(fake_email, blob)
+                    self.assertNotIn(fake_feishu, blob)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        # 5. L-01: 40-column narrow terminal wrapping (no truncation of 6+ buckets + Codex) & summary={} safety
+        many_groups = [
+            {
+                "name": "Gemini",
+                "buckets": [{"window": "5h", "remaining_fraction": 0.9} for _ in range(3)],
+            },
+            {
+                "name": "Claude",
+                "buckets": [{"window": "weekly", "remaining_fraction": 0.8} for _ in range(3)],
+            },
+        ]
+        with mock.patch("agy_dashboard.cli.shutil.get_terminal_size", return_value=os.terminal_size((40, 24))):
+            narrow_out = render_cli_report(
+                {
+                    "summary": {},
+                    "quota": {"available": True, "groups": many_groups},
+                    "codex": {
+                        "available": True,
+                        "quota": {
+                            "available": True,
+                            "is_official_provider": True,
+                            "plan_type": "pro",
+                            "buckets": [{"is_main_pool": True, "window": "weekly", "remaining_fraction": 0.78, "remaining_percent": 78.0}],
+                        },
+                    },
+                }
+            )
+        self.assertIn("Codex PRO Weekly:", narrow_out)
+
+    def test_codex_quota_round2_audit_edge_cases(self) -> None:
+        import threading
+        import urllib.request
+        from datetime import datetime, timezone
+        from unittest import mock
+        from agy_dashboard.cli import _vis_len
+        from agy_dashboard.external_collectors import _extract_codex_rpc_rate_limits
+        from agy_dashboard.server import ThreadingHTTPServer, create_handler
+
+        now_ep = int(datetime(2026, 12, 31, 4, 0, 0, tzinfo=timezone.utc).timestamp())
+        reset_ep = now_ep + 5 * 86400
+
+        def iso_ms(ep_sec: int, ms: int = 0) -> str:
+            base = datetime.fromtimestamp(ep_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            return f"{base}.{ms:03d}Z"
+
+        # 1. H-01 & L-01: RPC rateLimitsByLimitId fallback secret key + invalid fallback + string "false" booleans
+        fake_rpc_key = "sk-SyntheticFallbackSecretKey123456"
+        rpc_out = _extract_codex_rpc_rate_limits(
+            {
+                "rateLimitsByLimitId": {
+                    fake_rpc_key: {
+                        "primary": {"usedPercent": 15.0, "windowDurationMins": 300, "resetsAt": reset_ep},
+                        "credits": {"hasCredits": "false", "unlimited": "false", "balance": "0"},
+                        "spendControlReached": "false",
+                    },
+                    "invalid fallback!": {
+                        "primary": {"usedPercent": 25.0, "windowDurationMins": 300, "resetsAt": reset_ep},
+                    },
+                }
+            },
+            now_ep,
+        )
+        self.assertNotIn(fake_rpc_key, json.dumps(rpc_out))
+        self.assertNotIn("codex", rpc_out)
+        self.assertIn("sublimit", rpc_out)
+        self.assertFalse(rpc_out["sublimit"]["credits"]["unlimited"])
+        self.assertFalse(rpc_out["sublimit"]["credits"]["has_credits"])
+        self.assertFalse(rpc_out["sublimit"]["spend_control_reached"])
+
+        # Live HTTP check confirming /api/stats never leaks RPC fallback secret key
+        with tempfile.TemporaryDirectory() as tmp_rpc:
+            cli_d = os.path.join(tmp_rpc, "cli")
+            cdx_d = os.path.join(tmp_rpc, "codex")
+            os.makedirs(cli_d, exist_ok=True)
+            os.makedirs(os.path.join(cdx_d, "app-server-control"), exist_ok=True)
+            sock_stub = os.path.join(cdx_d, "app-server-control", "app-server-control.sock")
+            open(sock_stub, "w").close()
+            agg = AgyTokenCollector(
+                cli_dir=cli_d,
+                include_desktop=False,
+                enable_colab_cloud=False,
+                codex_dir=cdx_d,
+            )
+            agg.quota_fetcher._fetching = True
+            with mock.patch(
+                "agy_dashboard.external_collectors.read_codex_rate_limits_rpc",
+                return_value={
+                    "rateLimitsByLimitId": {
+                        fake_rpc_key: {
+                            "primary": {"usedPercent": 15.0, "windowDurationMins": 300, "resetsAt": reset_ep},
+                            "spendControlReached": "false",
+                        }
+                    }
+                },
+            ):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(agg))
+                port = httpd.server_address[1]
+                threading.Thread(target=httpd.serve_forever, daemon=True).start()
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stats?window=5h&refresh=1", timeout=5) as resp:
+                        body = resp.read().decode("utf-8")
+                    self.assertNotIn(fake_rpc_key, body)
+                    parsed_st = json.loads(body)
+                    self.assertFalse(parsed_st["codex"]["quota"]["rate_limit_reached"])
+                    self.assertEqual(parsed_st["codex"]["quota"]["buckets"][0]["limit_id"], "sublimit")
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+        # 2. H-02 (sub-second T+100ms snapshot vs T+900ms step) + disk cache v5 reload
+        with tempfile.TemporaryDirectory() as tmp_ms:
+            cdx_ms = os.path.join(tmp_ms, "codex")
+            s_ms = os.path.join(cdx_ms, "sessions")
+            os.makedirs(s_ms, exist_ok=True)
+            cache_ms = os.path.join(tmp_ms, "cache_v5.json")
+            sid_ms = "11111111-1111-4111-8111-111111111111"
+            p_ms = os.path.join(s_ms, f"rollout-2026-12-31T03-50-00-{sid_ms}.jsonl")
+            t_same = now_ep - 100
+            with open(p_ms, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(t_same - 10, 0), "type": "session_meta", "payload": {"id": sid_ms, "model_provider": "openai"}}) + "\n")
+                for i in range(1, 3):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(t_same - 10 + i, 0),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                        },
+                    }) + "\n")
+                # T + 100ms: 3rd step (total 300 tokens) + 10% quota snapshot -> 100% = 3000
+                f.write(json.dumps({
+                    "timestamp": iso_ms(t_same, 100),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 300, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": "pro",
+                        },
+                    },
+                }) + "\n")
+                # T + 900ms (same integer second!): 4th step (+100 tokens) with NO new rate_limits
+                f.write(json.dumps({
+                    "timestamp": iso_ms(t_same, 900),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 400, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                    },
+                }) + "\n")
+
+            c_ms1 = CodexCollector(codex_dir=cdx_ms, cache_path=cache_ms, enable_rpc_quota=False)
+            r_ms1 = c_ms1.collect(window="5h", now_epoch=now_ep)
+            est_ms1 = r_ms1["quota"]["primary_estimate"]
+            self.assertEqual(est_ms1["used"]["calls"], 3)
+            self.assertEqual(est_ms1["used"]["gross_tokens"], 300)
+            self.assertEqual(est_ms1["used"]["post_snapshot_calls"], 1)
+            self.assertEqual(est_ms1["total"]["gross_tokens"], 3000)
+
+            # Reload from v5 disk cache -> must still be 3000 (not 4000!)
+            c_ms2 = CodexCollector(codex_dir=cdx_ms, cache_path=cache_ms, enable_rpc_quota=False)
+            r_ms2 = c_ms2.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(r_ms2["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+            self.assertEqual(r_ms2["quota"]["primary_estimate"]["used"]["post_snapshot_calls"], 1)
+
+        # 3. H-03: SQLite WAL un-checkpointed provider update ("openai" -> "example_relay")
+        with tempfile.TemporaryDirectory() as tmp_wal:
+            cdx_wal = os.path.join(tmp_wal, "codex")
+            s_wal = os.path.join(cdx_wal, "sessions")
+            os.makedirs(s_wal, exist_ok=True)
+            db_wal_p = os.path.join(cdx_wal, "state_5.sqlite")
+            sid_wal = "22222222-2222-4222-8222-222222222222"
+
+            conn_w = sqlite3.connect(db_wal_p)
+            conn_w.execute("PRAGMA journal_mode=WAL")
+            conn_w.execute(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, "
+                "source TEXT, model_provider TEXT, cwd TEXT, title TEXT, tokens_used INTEGER, archived INTEGER, "
+                "model TEXT, first_user_message TEXT, agent_nickname TEXT, agent_path TEXT)"
+            )
+            conn_w.execute(
+                "INSERT INTO threads VALUES (?, '', ?, ?, 'cli', 'openai', '/tmp/w', 'WAL Sess', 300, 0, 'gpt-6.3-astra', '', '', '')",
+                (sid_wal, now_ep - 600, now_ep - 100),
+            )
+            conn_w.commit()
+            conn_w.execute("PRAGMA wal_checkpoint(FULL)")
+
+            # Rollout omits model_provider -> relies on state_5.sqlite
+            p_wal = os.path.join(s_wal, f"rollout-2026-12-31T03-40-00-{sid_wal}.jsonl")
+            with open(p_wal, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 500), "type": "session_meta", "payload": {"id": sid_wal}}) + "\n")
+                for i in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 500 + i * 10),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                            "rate_limits": (
+                                {"limit_id": "codex", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}, "plan_type": "pro"}
+                                if i == 3
+                                else None
+                            ),
+                        },
+                    }) + "\n")
+
+            c_wal = CodexCollector(codex_dir=cdx_wal, enable_rpc_quota=False)
+            self.assertEqual(c_wal.collect(window="5h", now_epoch=now_ep)["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+            # Hold reader open so WAL update CANNOT auto-checkpoint into main DB file
+            conn_hold = sqlite3.connect(db_wal_p)
+            conn_hold.execute("SELECT count(*) FROM threads").fetchall()
+            try:
+                conn_w.execute("UPDATE threads SET model_provider = 'example_relay' WHERE id = ?", (sid_wal,))
+                conn_w.commit()
+                # Main DB unchanged, change lives ONLY in state_5.sqlite-wal!
+                after_wal = c_wal.collect(window="5h", now_epoch=now_ep)
+                self.assertFalse(after_wal["quota"]["available"])
+            finally:
+                conn_hold.close()
+                conn_w.close()
+
+        # 4. M-01 (>80KB middle in-place rewrite), M-02 (fork same-second independent model step), M-04 (plus -> pro window clear), M-05 (diverged active & archived same session_id)
+        with tempfile.TemporaryDirectory() as tmp_m:
+            cdx_m = os.path.join(tmp_m, "codex")
+            s_m = os.path.join(cdx_m, "sessions")
+            a_m = os.path.join(cdx_m, "archived_sessions")
+            os.makedirs(s_m, exist_ok=True)
+            os.makedirs(a_m, exist_ok=True)
+
+            # M-01: >80KB file with quota in middle (>70KB head + >6KB tail), then same-size rewrite 10.0 -> 40.0
+            sid_big = "33333333-3333-4333-8333-333333333333"
+            p_big = os.path.join(s_m, f"rollout-2026-12-31T03-10-00-{sid_big}.jsonl")
+            pad_line = json.dumps({"type": "response_item", "payload": {"type": "note", "text": "x" * 8000}}) + "\n"
+            with open(p_big, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 800), "type": "session_meta", "payload": {"id": sid_big, "model_provider": "openai"}}) + "\n")
+                for _ in range(9):
+                    f.write(pad_line)  # ~72KB
+                for i in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 700 + i * 10),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                            "rate_limits": (
+                                {"limit_id": "codex", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}, "plan_type": "plus"}
+                                if i == 3
+                                else None
+                            ),
+                        },
+                    }) + "\n")
+                f.write(pad_line)  # >8KB tail
+
+            cm = CodexCollector(codex_dir=cdx_m, enable_rpc_quota=False)
+            self.assertEqual(cm.collect(window="5h", now_epoch=now_ep)["quota"]["buckets"][0]["used_percent"], 10.0)
+            with open(p_big, "rb") as rf:
+                big_bytes = rf.read()
+            rewritten_big = big_bytes.replace(b'"used_percent": 10.0', b'"used_percent": 40.0')
+            self.assertEqual(len(big_bytes), len(rewritten_big))
+            with open(p_big, "wb") as wf:
+                wf.write(rewritten_big)
+            st_b = os.stat(p_big)
+            os.utime(p_big, ns=(st_b.st_atime_ns, st_b.st_mtime_ns + 1_000_000))
+            self.assertEqual(cm.collect(window="5h", now_epoch=now_ep)["quota"]["buckets"][0]["used_percent"], 40.0)
+
+            # M-02: Fork session with independent same-second same-token step on a different model MUST NOT be deleted
+            fk2_sid = "44444444-4444-4444-8444-444444444444"
+            p_fk2 = os.path.join(s_m, f"rollout-2026-12-31T03-12-00-{fk2_sid}.jsonl")
+            with open(p_fk2, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 680), "type": "session_meta", "payload": {"id": fk2_sid, "forked_from_id": sid_big, "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 680), "type": "turn_context", "payload": {"model": "gpt-6.3-sol"}}) + "\n")
+                # Same integer second (now_ep - 670) and same 100 tokens as sid_big step 3, but 500ms & gpt-6.3-sol!
+                f.write(json.dumps({
+                    "timestamp": iso_ms(now_ep - 670, 500),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                    },
+                }) + "\n")
+            self.assertEqual(cm.collect(window="5h", now_epoch=now_ep)["summary"]["calls"], 4)
+
+            # M-05: Diverged active (4 steps) & archived (5 steps) sharing first 3 steps -> 6 distinct steps total!
+            os.unlink(p_big)
+            os.unlink(p_fk2)
+            sid_div = "55555555-5555-4555-8555-555555555555"
+            p_act = os.path.join(s_m, f"rollout-2026-12-31T03-20-00-{sid_div}.jsonl")
+            p_arc = os.path.join(a_m, f"rollout-2026-12-31T03-20-00-{sid_div}.jsonl")
+            shared_lines = [
+                json.dumps({"timestamp": iso_ms(now_ep - 600), "type": "session_meta", "payload": {"id": sid_div, "model_provider": "openai"}})
+            ] + [
+                json.dumps({
+                    "timestamp": iso_ms(now_ep - 600 + i * 10),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                    },
+                })
+                for i in range(1, 4)
+            ]
+            with open(p_arc, "w", encoding="utf-8") as f:
+                for ln in shared_lines:
+                    f.write(ln + "\n")
+                for j in (4, 5):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 600 + j * 10, 200),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * j, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                        },
+                    }) + "\n")
+            with open(p_act, "w", encoding="utf-8") as f:
+                for ln in shared_lines:
+                    f.write(ln + "\n")
+                f.write(json.dumps({
+                    "timestamp": iso_ms(now_ep - 500, 800),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {"input_tokens": 400, "cached_input_tokens": 0, "output_tokens": 0},
+                            "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                        },
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "primary": {"used_percent": 20.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            "plan_type": "plus",
+                        },
+                    },
+                }) + "\n")
+            out_div = cm.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(out_div["summary"]["calls"], 6)
+            self.assertEqual(out_div["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+            # M-04: Newer record on same limit_id ("codex") changes plan plus -> pro with primary: null, secondary: null
+            with open(p_act, "a", encoding="utf-8") as f:
+                f.write(json.dumps({
+                    "timestamp": iso_ms(now_ep - 50, 0),
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {
+                            "limit_id": "codex",
+                            "plan_type": "pro",
+                            "primary": None,
+                            "secondary": None,
+                        },
+                    },
+                }) + "\n")
+            out_m04 = cm.collect(window="5h", now_epoch=now_ep)
+            self.assertFalse(out_m04["quota"]["available"])
+            self.assertEqual(out_m04["quota"]["buckets"], [])
+            self.assertEqual(out_m04["quota"]["plan_type"], "pro")
+            self.assertEqual(out_m04["quota"]["plan_label"], "ChatGPT Pro")
+
+        # 5. M-03: Async RPC request A (old 5%) must NOT overwrite newer force_refresh request B (30%)
+        with tempfile.TemporaryDirectory() as tmp_race:
+            cdx_r = os.path.join(tmp_race, "codex")
+            os.makedirs(os.path.join(cdx_r, "app-server-control"), exist_ok=True)
+            open(os.path.join(cdx_r, "app-server-control", "app-server-control.sock"), "w").close()
+            cr = CodexCollector(codex_dir=cdx_r, enable_rpc_quota=True)
+            ev_bg_started = threading.Event()
+            ev_release_bg = threading.Event()
+            call_idx = 0
+            call_lock = threading.Lock()
+
+            def _staged_rpc(home_arg: str, timeout: float = 0.35) -> dict:
+                nonlocal call_idx
+                with call_lock:
+                    call_idx += 1
+                    my_idx = call_idx
+                if my_idx == 1:
+                    ev_bg_started.set()
+                    ev_release_bg.wait(timeout=3.0)
+                    return {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 5.0, "windowDurationMins": 10080, "resetsAt": reset_ep}}}
+                return {"rateLimits": {"limitId": "codex", "primary": {"usedPercent": 30.0, "windowDurationMins": 10080, "resetsAt": reset_ep}}}
+
+            with mock.patch("agy_dashboard.external_collectors.read_codex_rate_limits_rpc", side_effect=_staged_rpc):
+                # Trigger background request A (gen 1)
+                cr._get_rpc_rate_limits(force_refresh=False, is_official_provider=True, now_sec=now_ep)
+                self.assertTrue(ev_bg_started.wait(timeout=2.0))
+                # Trigger foreground force_refresh B (gen 2 -> 30%)
+                fg_res = cr._get_rpc_rate_limits(force_refresh=True, is_official_provider=True, now_sec=now_ep + 1)
+                self.assertEqual(fg_res["codex"]["primary"]["used_percent"], 30.0)
+                # Release slow background request A (5%) and verify cache retains 30%!
+                ev_release_bg.set()
+                time.sleep(0.08)
+                after_res = cr._get_rpc_rate_limits(force_refresh=False, is_official_provider=True, now_sec=now_ep + 2)
+                self.assertEqual(after_res["codex"]["primary"]["used_percent"], 30.0)
+
+        # 6. L-02: COLUMNS=40 CLI quota AND 100% capacity detail lines all fit within <= 40 display columns
+        with mock.patch("agy_dashboard.cli.shutil.get_terminal_size", return_value=os.terminal_size((40, 24))):
+            cli_40 = render_cli_report(
+                {
+                    "summary": {},
+                    "codex": {
+                        "available": True,
+                        "quota": {
+                            "available": True,
+                            "is_official_provider": True,
+                            "plan_type": "pro",
+                            "buckets": [{"is_main_pool": True, "window": "weekly", "remaining_fraction": 0.76, "remaining_percent": 76.0}],
+                            "primary_estimate": {
+                                "window": "weekly",
+                                "total": {"weighted": 911_400_000, "gross_tokens": 3_838_000_000, "billable_tokens": 43_800_000, "est_cost_usd": 2128},
+                                "remaining": {"gross_tokens": 2_917_000_000},
+                            },
+                        },
+                    },
+                }
+            )
+        # Extract the quota section (between the first two horizontal rules)
+        cli_lines = cli_40.splitlines()
+        hr_indices = [idx for idx, ln in enumerate(cli_lines) if ln.startswith("─" * 20)]
+        self.assertGreaterEqual(len(hr_indices), 2)
+        quota_block_lines = cli_lines[hr_indices[0] + 1 : hr_indices[1]]
+        self.assertGreaterEqual(len(quota_block_lines), 2)
+        for q_ln in quota_block_lines:
+            self.assertLessEqual(_vis_len(q_ln), 40, f"Line exceeded 40 cols ({_vis_len(q_ln)}): {q_ln!r}")
+
+    def test_codex_quota_round3_cross_provider_and_window_states(self) -> None:
+        import threading
+        import urllib.request
+        from datetime import datetime, timezone
+        from agy_dashboard.server import ThreadingHTTPServer, create_handler
+
+        now_ep = int(datetime(2026, 12, 31, 6, 0, 0, tzinfo=timezone.utc).timestamp())
+        reset_ep = now_ep + 5 * 86400
+
+        def iso_ms(ep_sec: int, ms: int = 0) -> str:
+            base = datetime.fromtimestamp(ep_sec, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            return f"{base}.{ms:03d}Z"
+
+        # 1. H-01: Same session_id mixed across official ("openai") and third-party ("example_relay") files
+        # Official capacity MUST stay 3000 (3 steps * 100 tok / 0.10) across cold, hot, disk reload, /api/stats & /api/mobile/overview!
+        with tempfile.TemporaryDirectory() as tmp_h1:
+            cli_d = os.path.join(tmp_h1, "cli")
+            cdx_d = os.path.join(tmp_h1, "codex")
+            s_dir = os.path.join(cdx_d, "sessions")
+            a_dir = os.path.join(cdx_d, "archived_sessions")
+            os.makedirs(cli_d, exist_ok=True)
+            os.makedirs(s_dir, exist_ok=True)
+            os.makedirs(a_dir, exist_ok=True)
+            cache_p = os.path.join(tmp_h1, "codex_v6.json")
+
+            shared_sid = "66666666-6666-4666-8666-666666666666"
+            p_oa = os.path.join(s_dir, f"rollout-2026-12-31T05-00-00-{shared_sid}.jsonl")
+            p_tp = os.path.join(a_dir, f"rollout-2026-12-31T04-00-00-{shared_sid}.jsonl")
+
+            with open(p_oa, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 600), "type": "session_meta", "payload": {"id": shared_sid, "model_provider": "openai"}}) + "\n")
+                for i in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 600 + i * 10, 100),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * i, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                            "rate_limits": (
+                                {"limit_id": "codex", "primary": {"used_percent": 10.0, "window_minutes": 10080, "resets_at": reset_ep}, "plan_type": "pro"}
+                                if i == 3
+                                else None
+                            ),
+                        },
+                    }) + "\n")
+
+            with open(p_tp, "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 900), "type": "session_meta", "payload": {"id": shared_sid, "model_provider": "example_relay"}}) + "\n")
+                for j in range(1, 4):
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 900 + j * 10, 200),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": {
+                                "total_token_usage": {"input_tokens": 100 * j, "cached_input_tokens": 0, "output_tokens": 0},
+                                "last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 0},
+                            },
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "primary": {"used_percent": 95.0, "window_minutes": 10080, "resets_at": reset_ep},
+                                "plan_type": "pro",
+                            },
+                        },
+                    }) + "\n")
+
+            c_cold = CodexCollector(codex_dir=cdx_d, cache_path=cache_p, enable_rpc_quota=False)
+            r_cold = c_cold.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(r_cold["summary"]["calls"], 6)
+            self.assertEqual(r_cold["quota"]["primary_estimate"]["used"]["calls"], 3)
+            self.assertEqual(r_cold["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+            # Hot in-memory cache + fresh disk cache reload
+            r_hot = c_cold.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(r_hot["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+            c_reload = CodexCollector(codex_dir=cdx_d, cache_path=cache_p, enable_rpc_quota=False)
+            r_reload = c_reload.collect(window="5h", now_epoch=now_ep)
+            self.assertEqual(r_reload["quota"]["primary_estimate"]["used"]["calls"], 3)
+            self.assertEqual(r_reload["quota"]["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+            # M-02: Appending corrupt/invalid windows ("NaN", "inf", negative window, overflow epoch) MUST preserve valid 10% & 3000 capacity!
+            for bad_idx, bad_win in enumerate(
+                [
+                    {"used_percent": "NaN", "window_minutes": 300},
+                    {"used_percent": "inf", "window_minutes": 300},
+                    {"used_percent": 15.0, "window_minutes": -5},
+                    {"used_percent": 15.0, "window_minutes": 300, "resets_at": 10**30},
+                ],
+                1,
+            ):
+                with open(p_oa, "a", encoding="utf-8") as f:
+                    f.write(
+                        json.dumps({
+                            "timestamp": iso_ms(now_ep - 100 + bad_idx),
+                            "type": "event_msg",
+                            "payload": {
+                                "type": "token_count",
+                                "info": None,
+                                "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": bad_win},
+                            },
+                        })
+                        + "\n"
+                    )
+
+            agg = AgyTokenCollector(
+                cli_dir=cli_d,
+                include_desktop=False,
+                enable_colab_cloud=False,
+                enable_quota_probe=False,
+                codex_dir=cdx_d,
+                codex_cache_path=cache_p,
+            )
+            agg.quota_fetcher._fetching = True
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), create_handler(agg))
+            port = httpd.server_address[1]
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stats?window=5h&refresh=1", timeout=5) as r1:
+                    st1 = json.loads(r1.read().decode("utf-8"))
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mobile/overview?window=5h&refresh=1", timeout=5) as r2:
+                    ov1 = json.loads(r2.read().decode("utf-8"))
+                for q_obj in (st1["codex"]["quota"], ov1["channels"]["codex"]["quota"]):
+                    self.assertTrue(q_obj["available"])
+                    self.assertEqual(q_obj["plan_type"], "pro")
+                    self.assertEqual(q_obj["buckets"][0]["used_percent"], 10.0)
+                    self.assertEqual(q_obj["primary_estimate"]["used"]["calls"], 3)
+                    self.assertEqual(q_obj["primary_estimate"]["total"]["gross_tokens"], 3000)
+
+                # 2. M-01: Newest explicit null clear MUST beat older 60% archived window regardless of file scan order!
+                sid_old_arc = "77777777-7777-4777-8777-777777777777"
+                p_old_arc = os.path.join(a_dir, f"rollout-2026-12-31T05-55-00-{sid_old_arc}.jsonl")
+                with open(p_old_arc, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"timestamp": iso_ms(now_ep - 200), "type": "session_meta", "payload": {"id": sid_old_arc, "model_provider": "openai"}}) + "\n")
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 180),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": None,
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "plan_type": "plus",
+                                "primary": {"used_percent": 60.0, "window_minutes": 10080, "resets_at": reset_ep},
+                            },
+                        },
+                    }) + "\n")
+                # Active file clears window at T - 10 (newer than archived T - 180, scanned BEFORE archived_sessions!)
+                with open(p_oa, "a", encoding="utf-8") as f:
+                    f.write(json.dumps({
+                        "timestamp": iso_ms(now_ep - 10),
+                        "type": "event_msg",
+                        "payload": {
+                            "type": "token_count",
+                            "info": None,
+                            "rate_limits": {
+                                "limit_id": "codex",
+                                "plan_type": "pro",
+                                "primary": None,
+                                "secondary": None,
+                            },
+                        },
+                    }) + "\n")
+
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/stats?window=5h&refresh=1", timeout=5) as r3:
+                    st2 = json.loads(r3.read().decode("utf-8"))
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/mobile/overview?window=5h&refresh=1", timeout=5) as r4:
+                    ov2 = json.loads(r4.read().decode("utf-8"))
+                for q_cleared in (st2["codex"]["quota"], ov2["channels"]["codex"]["quota"]):
+                    self.assertFalse(q_cleared["available"])
+                    self.assertEqual(q_cleared["buckets"], [])
+                    self.assertEqual(q_cleared["plan_type"], "pro")
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+
+        # Also verify reverse scan order (archived file has newer explicit clear, active file has older 60% window)
+        with tempfile.TemporaryDirectory() as tmp_rev:
+            cdx_rev = os.path.join(tmp_rev, "codex")
+            s_rev = os.path.join(cdx_rev, "sessions")
+            a_rev = os.path.join(cdx_rev, "archived_sessions")
+            os.makedirs(s_rev, exist_ok=True)
+            os.makedirs(a_rev, exist_ok=True)
+            sid_a = "88888888-8888-4888-8888-888888888881"
+            sid_b = "88888888-8888-4888-8888-888888888882"
+            with open(os.path.join(s_rev, f"rollout-{sid_a}.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 200), "type": "session_meta", "payload": {"id": sid_a, "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 180), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "plus", "primary": {"used_percent": 60.0, "window_minutes": 10080, "resets_at": reset_ep}}}}) + "\n")
+            with open(os.path.join(a_rev, f"rollout-{sid_b}.jsonl"), "w", encoding="utf-8") as f:
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 20), "type": "session_meta", "payload": {"id": sid_b, "model_provider": "openai"}}) + "\n")
+                f.write(json.dumps({"timestamp": iso_ms(now_ep - 10), "type": "event_msg", "payload": {"type": "token_count", "info": None, "rate_limits": {"limit_id": "codex", "plan_type": "pro", "primary": None, "secondary": None}}}) + "\n")
+            q_rev = CodexCollector(codex_dir=cdx_rev, enable_rpc_quota=False).collect(window="5h", now_epoch=now_ep)["quota"]
+            self.assertFalse(q_rev["available"])
+            self.assertEqual(q_rev["buckets"], [])
+            self.assertEqual(q_rev["plan_type"], "pro")
 
 
 if __name__ == "__main__":

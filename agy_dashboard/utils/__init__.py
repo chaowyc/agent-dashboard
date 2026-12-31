@@ -8,7 +8,13 @@ from .cacheutil import MISSING, lru_get, lru_set
 from .feishu_queue import enqueue_feishu_notice
 from .procutil import run_cmd_pg
 from .redact import redact_all_text, redact_secret_text, redact_secrets
-from .timeutil import format_dur_compact, parse_etime_seconds, parse_iso_epoch, parse_iso_utc
+from .timeutil import (
+    format_dur_compact,
+    parse_etime_seconds,
+    parse_iso_epoch,
+    parse_iso_utc,
+    parse_iso_utc_ms,
+)
 
 
 def ensure_private_dir(path: str) -> str:
@@ -60,6 +66,7 @@ __all__ = [
     "parse_etime_seconds",
     "parse_iso_epoch",
     "parse_iso_utc",
+    "parse_iso_utc_ms",
     "redact_all_text",
     "redact_secret_text",
     "redact_secrets",

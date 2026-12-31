@@ -7,7 +7,9 @@ try:
 except ImportError:  # pragma: no cover - Windows compatibility guard
     fcntl = None  # type: ignore[assignment]
 import glob
+import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -15,15 +17,23 @@ import shutil
 import sqlite3
 import threading
 import time
-from collections import OrderedDict, defaultdict
+from collections import Counter, OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 
 from .activity import external_activity
-from .codex_activity import probe_codex
-from .utils import lru_get, lru_set, parse_iso_utc as _parse_iso_epoch, redact_secret_text, run_cmd_pg
+from .codex_activity import probe_codex, read_codex_rate_limits_rpc
+from .utils import (
+    lru_get,
+    lru_set,
+    parse_iso_utc as _parse_iso_epoch,
+    parse_iso_utc_ms as _parse_iso_epoch_ms,
+    redact_all_text,
+    redact_secret_text,
+    run_cmd_pg,
+)
 
 
 USD_TO_HKD_RATE = 7.78
@@ -49,7 +59,7 @@ def sanitize_preview(text: str, limit: int = 120) -> str:
     return first_line
 
 
-_CODEX_CACHE_VERSION = 2
+_CODEX_CACHE_VERSION = 6
 _DSH_CACHE_VERSION = 3
 _EXT_CACHE_MAX_ENTRIES = 4096
 
@@ -162,11 +172,11 @@ def _test_flock_active(lock_path: str) -> bool:
 @lru_cache(maxsize=256)
 def _codex_model_rates_usd(model_name: str, gpt6_long_ctx: bool) -> tuple[float, float, float]:
     m = (model_name or "").lower()
-    if "6.2" in m and "astra" in m:
+    if ("6.2" in m or "6.3" in m) and "astra" in m:
         r_in, r_cache, r_out = 8.00, 0.40, 40.00
     elif "astra" in m:
         r_in, r_cache, r_out = 10.00, 1.00, 50.00
-    elif "6.2" in m and "sol" in m:
+    elif ("6.2" in m or "6.3" in m) and "sol" in m:
         r_in, r_cache, r_out = 2.00, 0.10, 10.00
     elif ("6.1" in m or "6-sol" in m or "6.0-sol" in m) and "sol" in m:
         r_in, r_cache, r_out = 2.00, 0.20, 10.00
@@ -332,17 +342,784 @@ def _timeline_grid(
 # Codex Collector (~/.codex)
 # ---------------------------------------------------------------------------
 
+_CODEX_PLAN_LABELS: dict[str, str] = {
+    "pro": "ChatGPT Pro",
+    "plus": "ChatGPT Plus",
+    "team": "ChatGPT Team",
+    "business": "ChatGPT Business",
+    "enterprise": "Enterprise",
+    "edu": "ChatGPT Edu",
+    "free": "Free",
+    "go": "ChatGPT Go",
+    "custom": "OpenAI",
+}
+_ALLOWED_CODEX_PLANS = frozenset(
+    {"pro", "plus", "team", "business", "enterprise", "edu", "free", "go"}
+)
+_ALLOWED_REACHED_TYPES = frozenset(
+    {
+        "primary",
+        "secondary",
+        "credits",
+        "spend_control",
+        "workspace",
+        "user",
+        "model",
+        "tokens",
+        "requests",
+        "rate_limited",
+    }
+)
+_NUMERIC_BAL_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_SAFE_LIMIT_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,40}$")
+_SAFE_LIMIT_NAME_RE = re.compile(r"^[A-Za-z0-9 _./:-]{1,48}$")
+_PII_TOKEN_RE = re.compile(
+    r"(?:[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|\b(?:cli|ou|oc|on|om)_[0-9a-fA-F]{12,}\b)"
+)
+_MIN_SAFE_EPOCH = 946_684_800       # 2000-01-01T00:00:00Z
+_MAX_SAFE_EPOCH = 4_102_444_800     # 2100-01-01T00:00:00Z
+_MAX_SAFE_EPOCH_MS = _MAX_SAFE_EPOCH * 1000
+_MAX_SAFE_WINDOW_MINS = 525_600     # 365 days
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+def _safe_bounded_int(val: Any, lo: int, hi: int) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if lo <= iv <= hi else None
+
+
+def _safe_epoch_to_iso_utc(ep: Any) -> str:
+    iv = _safe_bounded_int(ep, _MIN_SAFE_EPOCH, _MAX_SAFE_EPOCH)
+    if iv is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(iv, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _strict_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return False
+
+
+def _sanitize_single_limit_id_token(token: Any) -> str | None:
+    cand = str(token if token is not None else "").strip()
+    if not cand or _PII_TOKEN_RE.search(cand):
+        return None
+    red = redact_all_text(cand)
+    if red != cand or "REDACTED" in red.upper() or not _SAFE_LIMIT_ID_RE.fullmatch(cand):
+        return None
+    return cand
+
+
+def _sanitize_quota_limit_id(raw_id: Any, fallback: str = "codex") -> str:
+    has_raw = raw_id is not None and str(raw_id).strip() != ""
+    if has_raw:
+        return _sanitize_single_limit_id_token(raw_id) or "sublimit"
+    return _sanitize_single_limit_id_token(fallback) or "sublimit"
+
+
+def _sanitize_quota_limit_name(raw_name: Any) -> str:
+    cand = str(raw_name if raw_name is not None else "").strip()
+    if not cand or _PII_TOKEN_RE.search(cand):
+        return ""
+    red = redact_all_text(cand)
+    if red != cand or "REDACTED" in red.upper() or not _SAFE_LIMIT_NAME_RE.fullmatch(cand):
+        return ""
+    return cand
+
+
+def _file_prefix_digest(path: str, nbytes: int) -> str:
+    if nbytes <= 0:
+        return ""
+    try:
+        h = hashlib.blake2s(digest_size=8)
+        rem = nbytes
+        with open(path, "rb") as f:
+            while rem > 0:
+                buf = f.read(min(65536, rem))
+                if not buf:
+                    break
+                h.update(buf)
+                rem -= len(buf)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def _normalize_codex_rate_window(raw_win: Any) -> dict[str, Any] | None:
+    if not isinstance(raw_win, dict):
+        return None
+    used_raw = (
+        raw_win.get("used_percent")
+        if raw_win.get("used_percent") is not None
+        else raw_win.get("usedPercent")
+    )
+    used_f = _safe_finite_float(used_raw)
+    if used_f is None or used_f < 0.0 or used_f > 1000.0:
+        return None
+    used_pct = min(100.0, used_f)
+
+    mins_raw = (
+        raw_win.get("window_minutes")
+        if raw_win.get("window_minutes") is not None
+        else (
+            raw_win.get("windowDurationMins")
+            if raw_win.get("windowDurationMins") is not None
+            else raw_win.get("windowMinutes")
+        )
+    )
+    if mins_raw is None:
+        win_mins = 0
+    else:
+        wm = _safe_bounded_int(mins_raw, 0, _MAX_SAFE_WINDOW_MINS)
+        if wm is None:
+            return None
+        win_mins = wm
+
+    resets_raw = (
+        raw_win.get("resets_at")
+        if raw_win.get("resets_at") is not None
+        else raw_win.get("resetsAt")
+    )
+    if resets_raw in (None, 0, "", "0"):
+        resets_at = 0
+    else:
+        ra = _safe_bounded_int(resets_raw, _MIN_SAFE_EPOCH, _MAX_SAFE_EPOCH)
+        if ra is None:
+            return None
+        resets_at = ra
+
+    return {
+        "used_percent": round(used_pct, 6),
+        "window_minutes": win_mins,
+        "resets_at": resets_at,
+    }
+
+
+def _parse_codex_rate_window_state(
+    raw: dict[str, Any],
+    slot: str,
+) -> tuple[str, dict[str, Any] | None]:
+    """Classify window field into ('missing' | 'explicit_null' | 'valid' | 'invalid', window)."""
+    if slot not in raw:
+        return "missing", None
+    val = raw.get(slot)
+    if val is None:
+        return "explicit_null", None
+    norm = _normalize_codex_rate_window(val)
+    if norm is None:
+        return "invalid", None
+    return "valid", norm
+
+
+def _normalize_codex_rate_limit_record(
+    raw: Any,
+    observed_at: Any,
+    fallback_limit_id: str = "codex",
+    *,
+    observed_at_ms: Any = None,
+    line_seq: int = 0,
+    archived_file: bool = False,
+    source_rank: int = 2,
+    origin_path: str = "",
+) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    obs_sec = _safe_bounded_int(observed_at, 0, _MAX_SAFE_EPOCH)
+    if obs_sec is None:
+        obs_sec = 0
+    obs_ms = _safe_bounded_int(
+        observed_at_ms if observed_at_ms is not None else raw.get("observed_at_ms"),
+        0,
+        _MAX_SAFE_EPOCH_MS,
+    )
+    if obs_ms is None or obs_ms < obs_sec * 1000:
+        obs_ms = obs_sec * 1000
+
+    seq_val = _safe_bounded_int(
+        line_seq if line_seq else raw.get("line_seq", 0),
+        0,
+        1_000_000_000,
+    ) or 0
+    arch_val = _strict_bool(archived_file) or _strict_bool(raw.get("archived_file", False))
+    rank_val = _safe_bounded_int(
+        source_rank if source_rank else raw.get("source_rank", 2),
+        1,
+        3,
+    ) or 2
+    orig_p = str(origin_path or raw.get("origin_path") or "")
+
+    raw_lid = raw.get("limit_id") if raw.get("limit_id") is not None else raw.get("limitId")
+    limit_id = _sanitize_quota_limit_id(raw_lid, fallback=fallback_limit_id)
+    raw_lname = raw.get("limit_name") if raw.get("limit_name") is not None else raw.get("limitName")
+    limit_name = _sanitize_quota_limit_name(raw_lname)
+
+    plan_raw = str(raw.get("plan_type") or raw.get("planType") or "").strip().lower()
+    if plan_raw in _ALLOWED_CODEX_PLANS:
+        plan_type = plan_raw
+    elif plan_raw:
+        plan_type = "custom"
+    else:
+        plan_type = ""
+
+    p_state, primary = _parse_codex_rate_window_state(raw, "primary")
+    s_state, secondary = _parse_codex_rate_window_state(raw, "secondary")
+    # Reject malformed/corrupt window payloads (e.g., NaN, Inf, negative mins, overflow epoch)
+    # so they never masquerade as explicit null clears and wipe valid quota state.
+    if p_state == "invalid" or s_state == "invalid":
+        return None
+
+    if "explicit_null_clear" in raw:
+        explicit_null_clear = _strict_bool(raw.get("explicit_null_clear")) and primary is None and secondary is None
+    else:
+        explicit_null_clear = (
+            primary is None
+            and secondary is None
+            and (p_state == "explicit_null" or s_state == "explicit_null")
+        )
+
+    cr_raw = raw.get("credits")
+    has_credits = False
+    unlimited = False
+    balance = ""
+    if isinstance(cr_raw, dict):
+        has_credits = _strict_bool(
+            cr_raw.get("has_credits")
+            if "has_credits" in cr_raw
+            else cr_raw.get("hasCredits", False)
+        )
+        unlimited = _strict_bool(cr_raw.get("unlimited", False))
+        bal_cand = str(cr_raw.get("balance") if cr_raw.get("balance") is not None else "").strip()
+        if len(bal_cand) <= 24 and _NUMERIC_BAL_RE.fullmatch(bal_cand):
+            bf = _safe_finite_float(bal_cand)
+            if bf is not None:
+                balance = bal_cand
+
+    spend_reached = _strict_bool(
+        raw.get("spend_control_reached")
+        if "spend_control_reached" in raw
+        else raw.get("spendControlReached", False)
+    )
+    reached_raw = str(
+        raw.get("rate_limit_reached_type") or raw.get("rateLimitReachedType") or ""
+    ).strip().lower()
+    if reached_raw in _ALLOWED_REACHED_TYPES:
+        reached_type = reached_raw
+    elif reached_raw:
+        reached_type = "rate_limited"
+    else:
+        reached_type = ""
+
+    if (
+        primary is None
+        and secondary is None
+        and not has_credits
+        and not unlimited
+        and not plan_type
+        and not explicit_null_clear
+    ):
+        return None
+
+    return {
+        "limit_id": limit_id,
+        "limit_name": limit_name,
+        "plan_type": plan_type,
+        "primary": primary,
+        "secondary": secondary,
+        "explicit_null_clear": explicit_null_clear,
+        "credits": {
+            "has_credits": has_credits,
+            "unlimited": unlimited,
+            "balance": balance,
+        },
+        "spend_control_reached": spend_reached,
+        "rate_limit_reached_type": reached_type,
+        "observed_at": obs_sec,
+        "observed_at_ms": obs_ms,
+        "line_seq": seq_val,
+        "archived_file": arch_val,
+        "source_rank": rank_val,
+        "origin_path": orig_p,
+    }
+
+
+def _should_replace_codex_rate_limit(
+    prev: dict[str, Any] | None,
+    cand: dict[str, Any],
+) -> bool:
+    if prev is None:
+        return True
+    prev_src = int(prev.get("source_rank") or 1)
+    cand_src = int(cand.get("source_rank") or 1)
+    prev_official = prev_src >= 2
+    cand_official = cand_src >= 2
+    if cand_official and not prev_official:
+        return True
+    if prev_official and not cand_official:
+        return False
+
+    cand_ms = int(cand.get("observed_at_ms") or (int(cand.get("observed_at") or 0) * 1000))
+    prev_ms = int(prev.get("observed_at_ms") or (int(prev.get("observed_at") or 0) * 1000))
+    cand_key = (
+        cand_ms,
+        0 if cand.get("archived_file") else 1,
+        cand_src,
+        int(cand.get("line_seq") or 0),
+    )
+    prev_key = (
+        prev_ms,
+        0 if prev.get("archived_file") else 1,
+        prev_src,
+        int(prev.get("line_seq") or 0),
+    )
+
+    prev_has_win = bool(prev.get("primary") or prev.get("secondary"))
+    cand_has_win = bool(cand.get("primary") or cand.get("secondary"))
+    prev_cr = prev.get("credits") if isinstance(prev.get("credits"), dict) else {}
+    cand_cr = cand.get("credits") if isinstance(cand.get("credits"), dict) else {}
+    # Explicit null clear (`primary: null`) is a first-class snapshot and competes strictly by timestamp;
+    # only bare window-omitted pings (`cand_meaningful == False`) yield to stateful snapshots.
+    prev_meaningful = (
+        prev_has_win
+        or bool(prev_cr.get("unlimited") or prev_cr.get("has_credits") or prev.get("explicit_null_clear"))
+    )
+    cand_meaningful = (
+        cand_has_win
+        or bool(cand_cr.get("unlimited") or cand_cr.get("has_credits") or cand.get("explicit_null_clear"))
+    )
+    if cand_meaningful and not prev_meaningful:
+        return True
+    if prev_meaningful and not cand_meaningful:
+        return False
+
+    return cand_key >= prev_key
+
+
+def _extract_codex_rpc_rate_limits(
+    raw_rpc: Any,
+    observed_at: int,
+) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    if not isinstance(raw_rpc, dict):
+        return out
+    obs_sec = _safe_bounded_int(observed_at, 0, _MAX_SAFE_EPOCH) or 0
+    obs_ms = obs_sec * 1000
+    by_id_keys: set[str] = set()
+    by_id = raw_rpc.get("rateLimitsByLimitId") or raw_rpc.get("rate_limits_by_limit_id")
+    if isinstance(by_id, dict):
+        for seq_idx, (k, v) in enumerate(by_id.items(), 1):
+            rec = _normalize_codex_rate_limit_record(
+                v,
+                obs_sec,
+                fallback_limit_id=str(k or "codex"),
+                observed_at_ms=obs_ms,
+                line_seq=seq_idx,
+                archived_file=False,
+                source_rank=3,
+            )
+            if rec is not None:
+                lid = rec["limit_id"]
+                by_id_keys.add(lid)
+                if _should_replace_codex_rate_limit(out.get(lid), rec):
+                    out[lid] = rec
+    single = raw_rpc.get("rateLimits") or raw_rpc.get("rate_limits")
+    if isinstance(single, dict):
+        rec = _normalize_codex_rate_limit_record(
+            single,
+            obs_sec,
+            observed_at_ms=obs_ms,
+            line_seq=0,
+            archived_file=False,
+            source_rank=3,
+        )
+        if rec is not None:
+            lid = rec["limit_id"]
+            if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
+                out[lid] = rec
+    elif "primary" in raw_rpc or "secondary" in raw_rpc or "credits" in raw_rpc:
+        rec = _normalize_codex_rate_limit_record(
+            raw_rpc,
+            obs_sec,
+            observed_at_ms=obs_ms,
+            line_seq=0,
+            archived_file=False,
+            source_rank=3,
+        )
+        if rec is not None:
+            lid = rec["limit_id"]
+            if lid not in by_id_keys and _should_replace_codex_rate_limit(out.get(lid), rec):
+                out[lid] = rec
+    return out
+
+
+def _codex_window_meta(
+    win_mins: int,
+    slot: str,
+    limit_id: str,
+    limit_name: str,
+) -> tuple[str, str]:
+    if 240 <= win_mins <= 360:
+        w_key = "5h"
+        label = "5 小时滚动限额 (5h)" if win_mins == 300 else f"{win_mins // 60} 小时滚动限额"
+    elif win_mins >= 7200:
+        w_key = "weekly"
+        label = "周限额 (Weekly 7d)" if win_mins == 10080 else f"{round(win_mins / 1440, 1):g} 天周期限额"
+    elif win_mins == 60:
+        w_key = "1h"
+        label = "1 小时滚动限额 (1h)"
+    elif win_mins == 1440:
+        w_key = "24h"
+        label = "日限额 (24h)"
+    elif win_mins > 0:
+        w_key = f"{win_mins}m"
+        label = f"{win_mins // 60}h 限额" if win_mins % 60 == 0 else f"{win_mins}m 限额"
+    else:
+        w_key = slot
+        label = "主限额窗口" if slot == "primary" else "次级限额窗口"
+
+    if limit_id and limit_id.lower() != "codex":
+        tag = limit_name or limit_id
+        label = f"[{tag}] {label}"
+    return w_key, label
+
+
+def _empty_codex_quota(is_official_provider: bool = True) -> dict[str, Any]:
+    return {
+        "available": False,
+        "source": "none",
+        "observed_at": 0,
+        "plan_type": "",
+        "plan_label": "",
+        "is_official_provider": is_official_provider,
+        "rate_limit_reached": False,
+        "rate_limit_reached_type": "",
+        "credits": {"has_credits": False, "unlimited": False, "balance": ""},
+        "buckets": [],
+        "primary_estimate": None,
+        "secondary_estimate": None,
+    }
+
+
+def _build_codex_quota_summary(
+    merged_limits: dict[str, dict[str, Any]],
+    openai_steps: list[tuple[int, str, int, int, int, int, int]],
+    now_sec: int,
+    default_provider: str,
+    source: str,
+    unknown_provider_epochs: list[int] | None = None,
+) -> dict[str, Any]:
+    is_official = (default_provider or "").strip().lower() in ("", "openai")
+    if not merged_limits:
+        return _empty_codex_quota(is_official_provider=is_official)
+
+    ordered_ids = sorted(
+        merged_limits.keys(),
+        key=lambda k: (0 if k.lower() == "codex" else 1, -int(merged_limits[k].get("observed_at_ms") or 0), k),
+    )
+    has_main_pool_rec = any(k.lower() == "codex" for k in ordered_ids)
+
+    plan_type = ""
+    credits_out = {"has_credits": False, "unlimited": False, "balance": ""}
+    latest_obs = 0
+    rate_limit_reached = False
+    rate_limit_reached_type = ""
+
+    for lid in ordered_ids:
+        rec = merged_limits[lid]
+        obs = _safe_bounded_int(rec.get("observed_at"), 0, _MAX_SAFE_EPOCH) or 0
+        if obs > latest_obs:
+            latest_obs = obs
+        if not plan_type and rec.get("plan_type"):
+            plan_type = str(rec["plan_type"])
+        cr = rec.get("credits")
+        if isinstance(cr, dict) and (
+            cr.get("has_credits") or cr.get("unlimited") or (not credits_out["balance"] and cr.get("balance"))
+        ):
+            credits_out = {
+                "has_credits": bool(cr.get("has_credits", False)),
+                "unlimited": bool(cr.get("unlimited", False)),
+                "balance": str(cr.get("balance") or ""),
+            }
+
+    earliest_openai_ep = min((s[0] for s in openai_steps if s[0] > 0), default=0)
+    unk_epochs = unknown_provider_epochs or []
+
+    buckets: list[dict[str, Any]] = []
+    for lid in ordered_ids:
+        rec = merged_limits[lid]
+        is_main_pool = lid.lower() == "codex"
+        obs = _safe_bounded_int(rec.get("observed_at"), 0, _MAX_SAFE_EPOCH) or 0
+        obs_ms = _safe_bounded_int(rec.get("observed_at_ms"), 0, _MAX_SAFE_EPOCH_MS)
+        if obs_ms is None or obs_ms < obs * 1000:
+            obs_ms = obs * 1000
+        obs_seq = int(rec.get("line_seq") or 0)
+        obs_origin = str(rec.get("origin_path") or "")
+        lname = _sanitize_quota_limit_name(rec.get("limit_name"))
+        for slot in ("primary", "secondary"):
+            w = _normalize_codex_rate_window(rec.get(slot))
+            if not isinstance(w, dict):
+                continue
+            win_mins = int(w["window_minutes"])
+            resets_at = int(w["resets_at"])
+            raw_used_pct = float(w["used_percent"])
+            raw_used_frac = raw_used_pct / 100.0
+            raw_rem_frac = max(0.0, 1.0 - raw_used_frac)
+            is_stale = bool(resets_at > 0 and now_sec >= resets_at)
+
+            bucket_limit_reached = False
+            if is_stale:
+                disp_used_pct: float | None = None
+                disp_rem_pct: float | None = None
+                used_frac_out: float | None = None
+                rem_frac_out: float | None = None
+            else:
+                disp_used_pct = round(raw_used_pct, 1)
+                disp_rem_pct = round(max(0.0, 100.0 - raw_used_pct), 1)
+                used_frac_out = round(raw_used_frac, 4)
+                rem_frac_out = round(raw_rem_frac, 4)
+                if rec.get("spend_control_reached") or rec.get("rate_limit_reached_type") or raw_rem_frac <= 0.0:
+                    bucket_limit_reached = True
+                    if is_main_pool or not has_main_pool_rec:
+                        rate_limit_reached = True
+                        if not rate_limit_reached_type and rec.get("rate_limit_reached_type"):
+                            rate_limit_reached_type = str(rec["rate_limit_reached_type"])
+
+            w_key, w_label = _codex_window_meta(win_mins, slot, lid, lname)
+            reset_iso = _safe_epoch_to_iso_utc(resets_at)
+            reset_in_sec = max(0, resets_at - now_sec) if (resets_at > 0 and reset_iso) else 0
+
+            win_sec = (win_mins * 60) if win_mins > 0 else (7 * 86400 if w_key == "weekly" else 5 * 3600)
+            if resets_at > now_sec and reset_iso:
+                win_start_ep = resets_at - win_sec
+            else:
+                win_start_ep = now_sec - win_sec
+            win_start_ms = win_start_ep * 1000
+            cal_end_ep = obs if obs > 0 else now_sec
+            cal_end_ms = obs_ms if obs_ms > 0 else (now_sec * 1000 + 999)
+            now_cap_ms = (now_sec + 60) * 1000
+
+            u_calls = u_in = u_cache = u_out = u_reason = 0
+            u_weighted = 0.0
+            u_cost = 0.0
+            post_calls = post_gross = 0
+            post_cost = 0.0
+            unk_in_win = 0
+            if is_main_pool and not is_stale:
+                for st_item in openai_steps:
+                    ep, mod, u_i, c_i, o_t, r_t, s_ctx = st_item[:7]
+                    st_ms = int(st_item[7]) if len(st_item) > 7 and st_item[7] else (ep * 1000)
+                    st_seq = int(st_item[8]) if len(st_item) > 8 else 0
+                    st_origin = str(st_item[10]) if len(st_item) > 10 else ""
+                    if st_ms < win_start_ms:
+                        continue
+                    is_before_or_at_snap = (st_ms < cal_end_ms) or (
+                        st_ms == cal_end_ms
+                        and (not obs_origin or not st_origin or st_origin != obs_origin or obs_seq <= 0 or st_seq <= obs_seq)
+                    )
+                    if is_before_or_at_snap:
+                        u_calls += 1
+                        u_in += u_i
+                        u_cache += c_i
+                        u_out += o_t
+                        u_reason += r_t
+                        u_weighted += codex_weighted_equiv(mod, u_i, c_i, o_t, s_ctx)
+                        u_cost += estimate_codex_cost_usd(mod, u_i, c_i, o_t, s_ctx)
+                    elif st_ms <= now_cap_ms:
+                        post_calls += 1
+                        post_gross += u_i + c_i + o_t
+                        post_cost += estimate_codex_cost_usd(mod, u_i, c_i, o_t, s_ctx)
+                for u_ms in unk_epochs:
+                    if win_start_ms <= u_ms <= cal_end_ms:
+                        unk_in_win += 1
+
+            u_gross = u_in + u_cache + u_out
+            u_billable = u_in + u_out
+            u_hit = round(u_cache / (u_in + u_cache), 4) if (u_in + u_cache) > 0 else 0.0
+            used_stats = {
+                "calls": u_calls,
+                "in_tokens": u_in,
+                "cache_tokens": u_cache,
+                "out_tokens": u_out,
+                "reasoning_tokens": u_reason,
+                "gross_tokens": u_gross,
+                "billable_tokens": u_billable,
+                "weighted": round(u_weighted, 1),
+                "est_cost_usd": round(u_cost, 4),
+                "cache_hit_rate": u_hit,
+                "post_snapshot_calls": post_calls,
+                "post_snapshot_gross_tokens": post_gross,
+                "post_snapshot_cost_usd": round(post_cost, 4),
+                "excluded_unknown_provider_calls": unk_in_win,
+            }
+
+            tot_est: dict[str, Any] | None = None
+            rem_est: dict[str, Any] | None = None
+            per_1pct: dict[str, Any] | None = None
+            if not is_main_pool:
+                est_status = "sublimit_unattributed"
+            elif is_stale:
+                est_status = "quota_stale"
+            elif raw_used_frac < 0.01:
+                est_status = "idle"
+            elif u_calls < 3:
+                est_status = "insufficient_samples"
+            else:
+                est_status = (
+                    "partial_window"
+                    if (earliest_openai_ep > 0 and earliest_openai_ep > win_start_ep + 3600)
+                    else "calibrated"
+                )
+                scale = 1.0 / raw_used_frac
+                tot_est = {
+                    "gross_tokens": round(u_gross * scale),
+                    "billable_tokens": round(u_billable * scale),
+                    "in_tokens": round(u_in * scale),
+                    "cache_tokens": round(u_cache * scale),
+                    "out_tokens": round(u_out * scale),
+                    "weighted": round(u_weighted * scale, 1),
+                    "est_cost_usd": round(u_cost * scale, 2),
+                }
+                rem_est = {
+                    "gross_tokens": round(tot_est["gross_tokens"] * raw_rem_frac),
+                    "billable_tokens": round(tot_est["billable_tokens"] * raw_rem_frac),
+                    "in_tokens": round(tot_est["in_tokens"] * raw_rem_frac),
+                    "cache_tokens": round(tot_est["cache_tokens"] * raw_rem_frac),
+                    "out_tokens": round(tot_est["out_tokens"] * raw_rem_frac),
+                    "weighted": round(tot_est["weighted"] * raw_rem_frac, 1),
+                    "est_cost_usd": round(tot_est["est_cost_usd"] * raw_rem_frac, 2),
+                }
+                per_1pct = {
+                    "gross_tokens": round(tot_est["gross_tokens"] / 100.0),
+                    "billable_tokens": round(tot_est["billable_tokens"] / 100.0),
+                    "weighted": round(tot_est["weighted"] / 100.0, 1),
+                    "est_cost_usd": round(tot_est["est_cost_usd"] / 100.0, 2),
+                }
+
+            est_obj = {
+                "limit_id": lid,
+                "is_main_pool": is_main_pool,
+                "window": w_key,
+                "label": w_label,
+                "window_minutes": win_mins,
+                "window_start_epoch": win_start_ep,
+                "calibration_end_epoch": cal_end_ep,
+                "earliest_openai_epoch": earliest_openai_ep,
+                "status": est_status,
+                "used_fraction": used_frac_out,
+                "remaining_fraction": rem_frac_out,
+                "resets_at": resets_at,
+                "used": used_stats,
+                "total": tot_est,
+                "remaining": rem_est,
+                "per_1pct": per_1pct,
+            }
+            buckets.append(
+                {
+                    "limit_id": lid,
+                    "limit_name": lname,
+                    "is_main_pool": is_main_pool,
+                    "slot": slot,
+                    "window": w_key,
+                    "window_minutes": win_mins,
+                    "label": w_label,
+                    "used_percent": disp_used_pct,
+                    "remaining_percent": disp_rem_pct,
+                    "used_fraction": used_frac_out,
+                    "remaining_fraction": rem_frac_out,
+                    "recorded_used_percent": round(raw_used_pct, 1),
+                    "recorded_remaining_percent": round(max(0.0, 100.0 - raw_used_pct), 1),
+                    "bucket_limit_reached": bucket_limit_reached,
+                    "resets_at": resets_at if reset_iso else 0,
+                    "reset_time": reset_iso,
+                    "reset_in_sec": reset_in_sec,
+                    "is_stale_reset": is_stale,
+                    "observed_at": obs,
+                    "estimate": est_obj,
+                }
+            )
+
+    available = bool(buckets or credits_out["has_credits"] or credits_out["unlimited"])
+    if not available:
+        empty_q = _empty_codex_quota(is_official_provider=is_official)
+        if plan_type:
+            empty_q["plan_type"] = plan_type
+            empty_q["plan_label"] = _CODEX_PLAN_LABELS.get(plan_type, "OpenAI")
+            empty_q["observed_at"] = latest_obs
+        return empty_q
+
+    main_buckets = [b for b in buckets if b["is_main_pool"]]
+    primary_b: dict[str, Any] | None = None
+    secondary_b: dict[str, Any] | None = None
+    if main_buckets:
+        weekly_b = next((b for b in main_buckets if b["window"] == "weekly"), None)
+        win5h_b = next((b for b in main_buckets if b["window"] == "5h"), None)
+        primary_b = weekly_b or main_buckets[0]
+        if weekly_b is not None and win5h_b is not None:
+            secondary_b = win5h_b
+        else:
+            secondary_b = next((b for b in main_buckets if b is not primary_b), None)
+        if (
+            primary_b["estimate"]["total"] is None
+            and secondary_b is not None
+            and secondary_b["estimate"]["total"] is not None
+        ):
+            primary_b, secondary_b = secondary_b, primary_b
+
+    plan_label = _CODEX_PLAN_LABELS.get(plan_type, "OpenAI")
+    return {
+        "available": True,
+        "source": source,
+        "observed_at": latest_obs,
+        "plan_type": plan_type,
+        "plan_label": plan_label,
+        "is_official_provider": is_official,
+        "rate_limit_reached": rate_limit_reached,
+        "rate_limit_reached_type": rate_limit_reached_type,
+        "credits": credits_out,
+        "buckets": buckets,
+        "primary_estimate": primary_b["estimate"] if primary_b else None,
+        "secondary_estimate": secondary_b["estimate"] if secondary_b else None,
+    }
+
 
 @dataclass
 class _CodexRolloutCache:
     path: str
     colab_launches: list[tuple[str, int]] = field(default_factory=list)
     archived_file: bool = False
+    ino: int = 0
     mtime_ns: int = 0
     size: int = 0
     offset: int = 0
+    prefix_hash: str = ""
     session_id: str = ""
     parent_id: str = ""
+    forked_from_id: str = ""
     depth: int = 0
     agent_nickname: str = ""
     agent_path: str = ""
@@ -351,13 +1128,98 @@ class _CodexRolloutCache:
     current_model: str = ""
     first_prompt: str = ""
     meta_seen: bool = False
+    own_meta_seen: bool = False
     tot_seen: bool = False
+    line_seq: int = 0
     last_tot_sig: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0)
     last_context_tokens: int = 0
     peak_context_tokens: int = 0
     context_history: list[int] = field(default_factory=list)
-    # Step tuple: (epoch, model, uncached_in, cached_in, out_tok, reason_tok, step_ctx)
-    steps: list[tuple[int, str, int, int, int, int, int]] = field(default_factory=list)
+    # Step tuple: (epoch, model, uncached_in, cached_in, out_tok, reason_tok, step_ctx, ep_ms, line_seq, tot_sig)
+    steps: list[tuple[Any, ...]] = field(default_factory=list)
+    rate_limits: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+def _merge_same_session_entries(
+    prev: _CodexRolloutCache,
+    cand: _CodexRolloutCache,
+) -> _CodexRolloutCache:
+    """Merge duplicate/archived/diverged rollout files sharing the same session_id without dropping distinct steps."""
+    # Prefer non-archived active file as metadata primary; tie-break by more steps / newer mtime
+    if prev.archived_file and not cand.archived_file:
+        pri, sec = cand, prev
+    elif cand.archived_file and not prev.archived_file:
+        pri, sec = prev, cand
+    elif len(cand.steps) > len(prev.steps) or (len(cand.steps) == len(prev.steps) and cand.mtime_ns >= prev.mtime_ns):
+        pri, sec = cand, prev
+    else:
+        pri, sec = prev, cand
+
+    def _step_id(s: tuple[Any, ...]) -> tuple[Any, ...]:
+        ep = int(s[0])
+        ep_ms = int(s[7]) if len(s) > 7 and s[7] else ep * 1000
+        tsig = tuple(s[9]) if len(s) > 9 and isinstance(s[9], (list, tuple)) else ()
+        sprov = str(s[11]).strip().lower() if len(s) > 11 else ""
+        return (ep_ms, str(s[1]), int(s[2]), int(s[3]), int(s[4]), int(s[5]), int(s[6]), tsig, sprov)
+
+    c_pri = Counter(_step_id(s) for s in pri.steps)
+    c_sec = Counter(_step_id(s) for s in sec.steps)
+    if c_sec - c_pri:
+        # Secondary file has diverged/extra steps not in primary: merge preserving max multiplicity per event identity
+        merged_steps = list(pri.steps)
+        extra_budget = c_sec - c_pri
+        for s in sec.steps:
+            k = _step_id(s)
+            if extra_budget[k] > 0:
+                extra_budget[k] -= 1
+                merged_steps.append(s)
+        merged_steps.sort(
+            key=lambda s: (
+                int(s[7]) if len(s) > 7 and s[7] else int(s[0]) * 1000,
+                int(s[8]) if len(s) > 8 else 0,
+            )
+        )
+    else:
+        merged_steps = list(pri.steps)
+
+    sec_is_tp = bool(sec.model_provider.strip() and sec.model_provider.strip().lower() != "openai")
+    pri_is_tp = bool(pri.model_provider.strip() and pri.model_provider.strip().lower() != "openai")
+    merged_rl: dict[str, dict[str, Any]] = {} if sec_is_tp else dict(sec.rate_limits)
+    if not pri_is_tp:
+        for lid, rl_rec in pri.rate_limits.items():
+            if _should_replace_codex_rate_limit(merged_rl.get(lid), rl_rec):
+                merged_rl[lid] = dict(rl_rec)
+
+    return _CodexRolloutCache(
+        path=pri.path,
+        archived_file=pri.archived_file and sec.archived_file,
+        ino=pri.ino,
+        mtime_ns=max(pri.mtime_ns, sec.mtime_ns),
+        size=pri.size,
+        offset=pri.offset,
+        prefix_hash=pri.prefix_hash,
+        session_id=pri.session_id,
+        parent_id=pri.parent_id or sec.parent_id,
+        forked_from_id=pri.forked_from_id or sec.forked_from_id,
+        depth=pri.depth or sec.depth,
+        agent_nickname=pri.agent_nickname or sec.agent_nickname,
+        agent_path=pri.agent_path or sec.agent_path,
+        cwd=pri.cwd or sec.cwd,
+        model_provider=pri.model_provider or sec.model_provider,
+        current_model=pri.current_model or sec.current_model,
+        first_prompt=pri.first_prompt or sec.first_prompt,
+        meta_seen=pri.meta_seen or sec.meta_seen,
+        own_meta_seen=pri.own_meta_seen or sec.own_meta_seen,
+        tot_seen=pri.tot_seen or sec.tot_seen,
+        line_seq=pri.line_seq,
+        last_tot_sig=pri.last_tot_sig,
+        last_context_tokens=pri.last_context_tokens or sec.last_context_tokens,
+        peak_context_tokens=max(pri.peak_context_tokens, sec.peak_context_tokens),
+        context_history=list(pri.context_history or sec.context_history),
+        steps=merged_steps,
+        colab_launches=sorted(set(pri.colab_launches) | set(sec.colab_launches)),
+        rate_limits=merged_rl,
+    )
 
 
 class CodexCollector:
@@ -370,20 +1232,103 @@ class CodexCollector:
         "7d": 7 * 86400,
         "all": 0,
     }
+    _RPC_QUOTA_TTL_SEC = 30.0
 
-    def __init__(self, codex_dir: str | None = None, cache_path: str | None = None) -> None:
+    def __init__(
+        self,
+        codex_dir: str | None = None,
+        cache_path: str | None = None,
+        *,
+        enable_rpc_quota: bool = True,
+    ) -> None:
         self.codex_dir = codex_dir or os.path.join(os.path.expanduser("~"), ".codex")
         self.cache_path = cache_path
+        self.enable_rpc_quota = bool(enable_rpc_quota)
         self._lock = threading.Lock()
         self._rollouts: OrderedDict[str, _CodexRolloutCache] = OrderedDict()
         self._disk_cache_loaded: bool = False
         self._cache_dirty: bool = False
-        self._sqlite_cache: tuple[int, int, dict[str, dict[str, Any]], dict[str, str]] | None = None
+        self._sqlite_cache: tuple[tuple[int, int, int, int], dict[str, dict[str, Any]], dict[str, str]] | None = None
         self._index_cache: tuple[int, int, dict[str, str]] | None = None
         self._cfg_cache: tuple[int, int, dict[str, str]] | None = None
         self._ps_cache_at: float = 0.0
         self._ps_active_cwds: set[str] = set()
         self._ps_running_count: int = 0
+        self._rpc_quota_lock = threading.Lock()
+        self._rpc_quota_raw: dict[str, Any] | None = None
+        self._rpc_quota_observed_at: int = 0
+        self._rpc_quota_checked_mono: float = 0.0
+        self._rpc_quota_inflight: bool = False
+        self._rpc_quota_gen: int = 0
+        self._rpc_quota_applied_gen: int = 0
+        self._rpc_quota_inflight_gen: int = 0
+
+    def _poll_rpc_rate_limits_once(self, obs_epoch: int, req_gen: int) -> None:
+        try:
+            rl = read_codex_rate_limits_rpc(self.codex_dir, timeout=0.35)
+        except Exception:
+            rl = None
+        with self._rpc_quota_lock:
+            if self._rpc_quota_inflight_gen == req_gen:
+                self._rpc_quota_inflight = False
+            if req_gen < self._rpc_quota_applied_gen:
+                return
+            self._rpc_quota_checked_mono = time.monotonic()
+            if isinstance(rl, dict):
+                self._rpc_quota_raw = rl
+                self._rpc_quota_observed_at = obs_epoch
+                self._rpc_quota_applied_gen = req_gen
+
+    def _get_rpc_rate_limits(
+        self,
+        *,
+        force_refresh: bool,
+        is_official_provider: bool,
+        now_sec: int,
+    ) -> dict[str, dict[str, Any]]:
+        if not self.enable_rpc_quota or not is_official_provider:
+            return {}
+        sock_p = os.path.join(self.codex_dir, "app-server-control", "app-server-control.sock")
+        try:
+            os.stat(sock_p)
+        except OSError:
+            return {}
+
+        if force_refresh:
+            with self._rpc_quota_lock:
+                self._rpc_quota_gen += 1
+                fg_gen = self._rpc_quota_gen
+                self._rpc_quota_applied_gen = fg_gen
+            self._poll_rpc_rate_limits_once(now_sec, fg_gen)
+        else:
+            now_mono = time.monotonic()
+            bg_gen = 0
+            with self._rpc_quota_lock:
+                if (
+                    not self._rpc_quota_inflight
+                    and (
+                        self._rpc_quota_checked_mono <= 0.0
+                        or (now_mono - self._rpc_quota_checked_mono) >= self._RPC_QUOTA_TTL_SEC
+                    )
+                ):
+                    self._rpc_quota_gen += 1
+                    bg_gen = self._rpc_quota_gen
+                    self._rpc_quota_inflight = True
+                    self._rpc_quota_inflight_gen = bg_gen
+            if bg_gen > 0:
+                threading.Thread(
+                    target=self._poll_rpc_rate_limits_once,
+                    args=(now_sec, bg_gen),
+                    name="codex-rpc-quota",
+                    daemon=True,
+                ).start()
+
+        with self._rpc_quota_lock:
+            raw_cached = self._rpc_quota_raw
+            obs_cached = self._rpc_quota_observed_at or now_sec
+        if not isinstance(raw_cached, dict):
+            return {}
+        return _extract_codex_rpc_rate_limits(raw_cached, obs_cached)
 
     def _load_disk_cache(self) -> None:
         if self._disk_cache_loaded:
@@ -413,28 +1358,77 @@ class CodexCollector:
                     int(raw_sig[3]) if len(raw_sig) > 3 else 0,
                     int(raw_sig[4]) if len(raw_sig) > 4 else 0,
                 )
-                steps = [
-                    (
-                        int(s[0]),
-                        str(s[1]),
-                        int(s[2]),
-                        int(s[3]),
-                        int(s[4]),
-                        int(s[5]),
-                        int(s[6]),
+                steps = []
+                for s in (rec.get("steps") or []):
+                    if not isinstance(s, (list, tuple)) or len(s) < 7:
+                        continue
+                    s_ep = _safe_bounded_int(s[0], 0, _MAX_SAFE_EPOCH)
+                    if s_ep is None:
+                        continue
+                    s_ms = (
+                        _safe_bounded_int(s[7], 0, _MAX_SAFE_EPOCH_MS)
+                        if len(s) > 7
+                        else None
                     )
-                    for s in (rec.get("steps") or [])
-                    if isinstance(s, (list, tuple)) and len(s) >= 7
-                ]
+                    if s_ms is None or s_ms < s_ep * 1000:
+                        s_ms = s_ep * 1000
+                    s_seq = max(0, int(s[8] or 0)) if len(s) > 8 else 0
+                    raw_tsig = s[9] if len(s) > 9 and isinstance(s[9], (list, tuple)) and len(s[9]) >= 5 else [0, 0, 0, 0, 0]
+                    s_tsig = (
+                        max(0, int(raw_tsig[0])),
+                        max(0, int(raw_tsig[1])),
+                        max(0, int(raw_tsig[2])),
+                        max(0, int(raw_tsig[3])),
+                        max(0, int(raw_tsig[4])),
+                    )
+                    s_prov = (
+                        str(s[10] if len(s) == 11 and not str(s[10]).startswith("/") else (s[11] if len(s) > 11 else (rec.get("model_provider") or "")))
+                    )
+                    steps.append(
+                        (
+                            s_ep,
+                            str(s[1]),
+                            max(0, int(s[2])),
+                            max(0, int(s[3])),
+                            max(0, int(s[4])),
+                            max(0, int(s[5])),
+                            max(0, int(s[6])),
+                            s_ms,
+                            s_seq,
+                            s_tsig,
+                            str(rec.get("path") or p),
+                            s_prov,
+                        )
+                    )
+                is_arch_rec = bool(rec.get("archived_file", False))
+                rl_loaded: dict[str, dict[str, Any]] = {}
+                if isinstance(rec.get("rate_limits"), dict):
+                    for k, v in rec["rate_limits"].items():
+                        if not isinstance(v, dict):
+                            continue
+                        norm = _normalize_codex_rate_limit_record(
+                            v,
+                            v.get("observed_at", 0),
+                            fallback_limit_id=str(k or "codex"),
+                            observed_at_ms=v.get("observed_at_ms"),
+                            line_seq=int(v.get("line_seq") or 0),
+                            archived_file=is_arch_rec,
+                        )
+                        if norm is not None:
+                            rl_loaded[norm["limit_id"]] = norm
+
                 ent = _CodexRolloutCache(
                     path=str(rec.get("path") or p),
-                    archived_file=bool(rec.get("archived_file", False)),
-                    mtime_ns=int(rec.get("mtime_ns") or 0),
-                    size=int(rec.get("size") or 0),
-                    offset=int(rec.get("offset") or 0),
+                    archived_file=is_arch_rec,
+                    ino=max(0, int(rec.get("ino") or 0)),
+                    mtime_ns=max(0, int(rec.get("mtime_ns") or 0)),
+                    size=max(0, int(rec.get("size") or 0)),
+                    offset=max(0, int(rec.get("offset") or 0)),
+                    prefix_hash=str(rec.get("prefix_hash") or "")[:32],
                     session_id=str(rec.get("session_id") or ""),
                     parent_id=str(rec.get("parent_id") or ""),
-                    depth=int(rec.get("depth") or 0),
+                    forked_from_id=str(rec.get("forked_from_id") or ""),
+                    depth=max(0, int(rec.get("depth") or 0)),
                     agent_nickname=str(rec.get("agent_nickname") or ""),
                     agent_path=str(rec.get("agent_path") or ""),
                     cwd=str(rec.get("cwd") or ""),
@@ -442,13 +1436,21 @@ class CodexCollector:
                     current_model=str(rec.get("current_model") or ""),
                     first_prompt=sanitize_preview(str(rec.get("first_prompt") or "")),
                     meta_seen=bool(rec.get("meta_seen", False)),
+                    own_meta_seen=bool(rec.get("own_meta_seen", rec.get("meta_seen", False))),
                     tot_seen=bool(rec.get("tot_seen", False)),
+                    line_seq=max(0, int(rec.get("line_seq") or 0)),
                     last_tot_sig=sig,
-                    last_context_tokens=int(rec.get("last_context_tokens") or 0),
-                    peak_context_tokens=int(rec.get("peak_context_tokens") or 0),
-                    context_history=[int(x) for x in (rec.get("context_history") or [])[-30:]],
+                    last_context_tokens=max(0, int(rec.get("last_context_tokens") or 0)),
+                    peak_context_tokens=max(0, int(rec.get("peak_context_tokens") or 0)),
+                    context_history=[max(0, int(x)) for x in (rec.get("context_history") or [])[-30:]],
                     steps=steps,
-                    colab_launches=[(str(name), int(epoch)) for name, epoch in rec.get("colab_launches", [])],
+                    colab_launches=[
+                        (str(name), ep_l)
+                        for name, raw_ep in (rec.get("colab_launches") or [])
+                        for ep_l in [_safe_bounded_int(raw_ep, 0, _MAX_SAFE_EPOCH)]
+                        if ep_l is not None
+                    ],
+                    rate_limits=rl_loaded,
                 )
                 lru_set(self._rollouts, str(p), ent, _EXT_CACHE_MAX_ENTRIES)
             except Exception:
@@ -462,11 +1464,14 @@ class CodexCollector:
             files_out[p] = {
                 "path": ent.path,
                 "archived_file": ent.archived_file,
+                "ino": ent.ino,
                 "mtime_ns": ent.mtime_ns,
                 "size": ent.size,
                 "offset": ent.offset,
+                "prefix_hash": ent.prefix_hash,
                 "session_id": ent.session_id,
                 "parent_id": ent.parent_id,
+                "forked_from_id": ent.forked_from_id,
                 "depth": ent.depth,
                 "agent_nickname": ent.agent_nickname,
                 "agent_path": ent.agent_path,
@@ -475,13 +1480,32 @@ class CodexCollector:
                 "current_model": ent.current_model,
                 "first_prompt": sanitize_preview(ent.first_prompt),
                 "meta_seen": ent.meta_seen,
+                "own_meta_seen": ent.own_meta_seen,
                 "tot_seen": ent.tot_seen,
+                "line_seq": ent.line_seq,
                 "last_tot_sig": list(ent.last_tot_sig),
                 "last_context_tokens": ent.last_context_tokens,
                 "peak_context_tokens": ent.peak_context_tokens,
                 "context_history": list(ent.context_history[-30:]),
-                "steps": [list(s) for s in ent.steps],
+                "steps": [
+                    [
+                        s[0],
+                        s[1],
+                        s[2],
+                        s[3],
+                        s[4],
+                        s[5],
+                        s[6],
+                        s[7] if len(s) > 7 else s[0] * 1000,
+                        s[8] if len(s) > 8 else 0,
+                        list(s[9]) if len(s) > 9 and isinstance(s[9], (list, tuple)) else [0, 0, 0, 0, 0],
+                        ent.path,
+                        str(s[11]) if len(s) > 11 else ent.model_provider,
+                    ]
+                    for s in ent.steps
+                ],
                 "colab_launches": ent.colab_launches,
+                "rate_limits": ent.rate_limits,
             }
         _atomic_write_json_0600(
             self.cache_path,
@@ -550,49 +1574,67 @@ class CodexCollector:
             st = os.stat(db_p)
         except OSError:
             return {}, {}
-        if self._sqlite_cache and self._sqlite_cache[0] == st.st_mtime_ns and self._sqlite_cache[1] == st.st_size:
-            return self._sqlite_cache[2], self._sqlite_cache[3]
-
-        rows_map: dict[str, dict[str, Any]] = {}
-        edges: dict[str, str] = {}
-        conn = None
+        wal_p = f"{db_p}-wal"
         try:
-            conn = sqlite3.connect(f"file:{db_p}?immutable=1", uri=True, timeout=0.5)
-            conn.row_factory = sqlite3.Row
-            for r in conn.execute(
-                """
-                SELECT id, rollout_path, created_at, updated_at, source,
-                       model_provider, cwd, title, tokens_used, archived,
-                       model, first_user_message, agent_nickname, agent_path
-                FROM threads
-                """
-            ).fetchall():
-                d = dict(r)
-                rows_map[str(d["id"])] = d
+            wst = os.stat(wal_p)
+            wal_mtime_ns, wal_size = wst.st_mtime_ns, wst.st_size
+        except OSError:
+            wal_mtime_ns, wal_size = 0, 0
+
+        cache_sig = (st.st_mtime_ns, st.st_size, wal_mtime_ns, wal_size)
+        if self._sqlite_cache and self._sqlite_cache[0] == cache_sig:
+            return self._sqlite_cache[1], self._sqlite_cache[2]
+
+        uris = [(f"file:{db_p}?mode=ro", 0.8)]
+        if wal_size == 0:
+            uris.append((f"file:{db_p}?immutable=1", 0.5))
+
+        for uri_arg, tm in uris:
+            rows_map: dict[str, dict[str, Any]] = {}
+            edges: dict[str, str] = {}
+            conn = None
             try:
-                for er in conn.execute(
-                    "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"
+                conn = sqlite3.connect(uri_arg, uri=True, timeout=tm)
+                conn.row_factory = sqlite3.Row
+                for r in conn.execute(
+                    """
+                    SELECT id, rollout_path, created_at, updated_at, source,
+                           model_provider, cwd, title, tokens_used, archived,
+                           model, first_user_message, agent_nickname, agent_path
+                    FROM threads
+                    """
                 ).fetchall():
-                    p_id = str(er["parent_thread_id"] or "").strip()
-                    c_id = str(er["child_thread_id"] or "").strip()
-                    if p_id and c_id:
-                        edges[c_id] = p_id
-            except sqlite3.Error:
-                pass
-            self._sqlite_cache = (st.st_mtime_ns, st.st_size, rows_map, edges)
-            return rows_map, edges
-        except sqlite3.Error:
-            return (
-                (self._sqlite_cache[2], self._sqlite_cache[3])
-                if self._sqlite_cache
-                else ({}, {})
-            )
-        finally:
-            if conn is not None:
+                    d = dict(r)
+                    rows_map[str(d["id"])] = d
                 try:
-                    conn.close()
+                    for er in conn.execute(
+                        "SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges"
+                    ).fetchall():
+                        p_id = str(er["parent_thread_id"] or "").strip()
+                        c_id = str(er["child_thread_id"] or "").strip()
+                        if p_id and c_id:
+                            edges[c_id] = p_id
                 except sqlite3.Error:
                     pass
+                self._sqlite_cache = (cache_sig, rows_map, edges)
+                return rows_map, edges
+            except sqlite3.Error:
+                continue
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except sqlite3.Error:
+                        pass
+
+        if wal_size > 0:
+            # Active unreadable WAL: never trust stale pre-WAL provider metadata
+            return {}, {}
+        return (
+            (self._sqlite_cache[1], self._sqlite_cache[2])
+            if self._sqlite_cache
+            else ({}, {})
+        )
 
     def _scan_active_locks_and_procs(self, default_provider: str = "") -> tuple[set[str], int]:
         active_ids: set[str] = set()
@@ -626,15 +1668,42 @@ class CodexCollector:
         except OSError:
             return None
 
+        m_id = _UUID_SUFFIX_RE.search(os.path.basename(path))
+        file_uuid = m_id.group(1) if m_id else ""
+
         entry = lru_get(self._rollouts, path, None)
-        if entry is not None and entry.mtime_ns == st.st_mtime_ns and entry.size == st.st_size:
+        if (
+            entry is not None
+            and (entry.ino == 0 or entry.ino == st.st_ino)
+            and entry.mtime_ns == st.st_mtime_ns
+            and entry.size == st.st_size
+            and entry.offset == st.st_size
+        ):
+            if entry.archived_file != archived_file:
+                entry.archived_file = archived_file
             return entry
 
-        if entry is None or st.st_size < entry.size:
-            entry = _CodexRolloutCache(path=path, archived_file=archived_file)
-            m_id = _UUID_SUFFIX_RE.search(os.path.basename(path))
-            if m_id:
-                entry.session_id = m_id.group(1)
+        need_reset = False
+        if entry is None or st.st_size < entry.offset:
+            need_reset = True
+        elif entry.ino and st.st_ino and entry.ino != st.st_ino:
+            need_reset = True
+        elif entry.offset > 0 and st.st_size == entry.offset and st.st_mtime_ns != entry.mtime_ns:
+            # Same-size modification (e.g., middle in-place rewrite on any file size): re-parse cleanly
+            need_reset = True
+        elif entry.offset > 0 and entry.prefix_hash:
+            cur_digest = _file_prefix_digest(path, entry.offset)
+            if cur_digest and cur_digest != entry.prefix_hash:
+                need_reset = True
+
+        if need_reset:
+            entry = _CodexRolloutCache(path=path, archived_file=archived_file, ino=st.st_ino)
+            if file_uuid:
+                entry.session_id = file_uuid
+        else:
+            assert entry is not None
+            entry.archived_file = archived_file
+            entry.ino = st.st_ino
 
         try:
             with open(path, "rb") as f:
@@ -644,37 +1713,58 @@ class CodexCollector:
             return entry
 
         if not chunk:
-            if entry.mtime_ns != st.st_mtime_ns or entry.size != st.st_size or path not in self._rollouts:
+            if (
+                entry.mtime_ns != st.st_mtime_ns
+                or entry.size != entry.offset
+                or path not in self._rollouts
+            ):
                 entry.mtime_ns = st.st_mtime_ns
-                entry.size = st.st_size
+                entry.size = entry.offset
+                if entry.offset > 0 and not entry.prefix_hash:
+                    entry.prefix_hash = _file_prefix_digest(path, entry.offset)
                 lru_set(self._rollouts, path, entry, _EXT_CACHE_MAX_ENTRIES)
                 self._cache_dirty = True
             return entry
 
         last_nl = chunk.rfind(b"\n")
+        has_partial_tail = False
         if last_nl == -1:
             stripped = chunk.strip()
             if stripped.startswith(b"{") and stripped.endswith(b"}"):
-                complete_bytes = chunk
+                try:
+                    probe_obj = json.loads(stripped)
+                except Exception:
+                    probe_obj = None
+                if isinstance(probe_obj, dict):
+                    complete_bytes = chunk
+                else:
+                    entry.size = entry.offset
+                    lru_set(self._rollouts, path, entry, _EXT_CACHE_MAX_ENTRIES)
+                    return entry
             else:
+                entry.size = entry.offset
+                lru_set(self._rollouts, path, entry, _EXT_CACHE_MAX_ENTRIES)
                 return entry
         else:
             complete_bytes = chunk[: last_nl + 1]
+            has_partial_tail = (last_nl + 1) < len(chunk)
 
         entry.offset = entry.offset + len(complete_bytes)
         entry.mtime_ns = st.st_mtime_ns
-        entry.size = st.st_size
+        entry.size = entry.offset if has_partial_tail else st.st_size
+        entry.prefix_hash = _file_prefix_digest(path, entry.offset)
 
         for raw_line in complete_bytes.splitlines():
             if not raw_line:
                 continue
+            entry.line_seq += 1
             # Fast-skip huge response_item payloads (diffs, tool outputs) before json.loads
             need_user = not entry.first_prompt and b'"user_message"' in raw_line
             if (
                 b'"token_count"' not in raw_line
                 and b'"turn_context"' not in raw_line
                 and b'"thread_settings_applied"' not in raw_line
-                and not (not entry.meta_seen and b'"session_meta"' in raw_line)
+                and not (not entry.own_meta_seen and b'"session_meta"' in raw_line)
                 and not need_user
                 and not (b'"function_call"' in raw_line and b'colab-run' in raw_line)
             ):
@@ -683,37 +1773,76 @@ class CodexCollector:
                 obj = json.loads(raw_line)
             except Exception:
                 continue
+            if not isinstance(obj, dict):
+                continue
             rec_type = obj.get("type")
             pl = obj.get("payload")
             if not isinstance(pl, dict):
                 continue
 
             if rec_type == "session_meta":
-                # Forked/resumed rollouts replay ancestor session_meta lines; keep only the first record
-                if entry.meta_seen:
+                meta_id = str(pl.get("id") or "").strip()
+                meta_sid = str(pl.get("session_id") or "").strip()
+                meta_fork = str(
+                    pl.get("forked_from_id")
+                    or pl.get("forkedFromId")
+                    or pl.get("forked_from")
+                    or ""
+                ).strip()
+                src = pl.get("source")
+                ts_info: dict[str, Any] = {}
+                is_subagent = bool(pl.get("parent_thread_id"))
+                if isinstance(src, dict):
+                    if "subagent" in src:
+                        is_subagent = True
+                        sub = src.get("subagent")
+                        if isinstance(sub, dict):
+                            if isinstance(sub.get("thread_spawn"), dict):
+                                ts_info = sub["thread_spawn"]
+                            elif isinstance(sub.get("other"), str) and not entry.agent_nickname:
+                                entry.agent_nickname = str(sub["other"])
+                    elif isinstance(src.get("fork"), dict) and not meta_fork:
+                        fk_d = src["fork"]
+                        meta_fork = str(
+                            fk_d.get("parent_thread_id") or fk_d.get("thread_id") or ""
+                        ).strip()
+
+                # Replayed ancestor session_meta in a forked/subagent file whose filename carries file_uuid
+                if file_uuid and meta_id and meta_id != file_uuid:
+                    entry.meta_seen = True
+                    if not is_subagent and not entry.parent_id and not entry.forked_from_id:
+                        entry.forked_from_id = meta_id
+                    if pl.get("cwd") and not entry.cwd:
+                        entry.cwd = str(pl["cwd"])
+                    if pl.get("model_provider") and not entry.model_provider:
+                        entry.model_provider = str(pl["model_provider"])
                     continue
+
+                if entry.own_meta_seen:
+                    continue
+                entry.own_meta_seen = True
                 entry.meta_seen = True
-                sid = str(pl.get("id") or pl.get("session_id") or "").strip()
+                sid = meta_id or meta_sid
                 if sid:
                     entry.session_id = sid
+                if meta_fork and meta_fork != entry.session_id:
+                    entry.forked_from_id = meta_fork
+                elif not is_subagent and meta_sid and meta_sid != entry.session_id and not entry.forked_from_id:
+                    entry.forked_from_id = meta_sid
                 if pl.get("cwd"):
                     entry.cwd = str(pl["cwd"])
                 if pl.get("model_provider"):
                     entry.model_provider = str(pl["model_provider"])
+                    if entry.steps:
+                        entry.steps = [
+                            (*st_r[:11], entry.model_provider) if (len(st_r) > 11 and not st_r[11]) else st_r
+                            for st_r in entry.steps
+                        ]
                 if pl.get("agent_nickname"):
                     entry.agent_nickname = str(pl["agent_nickname"])
                 if pl.get("agent_path"):
                     entry.agent_path = str(pl["agent_path"])
 
-                src = pl.get("source")
-                ts_info: dict[str, Any] = {}
-                if isinstance(src, dict):
-                    sub = src.get("subagent")
-                    if isinstance(sub, dict):
-                        if isinstance(sub.get("thread_spawn"), dict):
-                            ts_info = sub["thread_spawn"]
-                        elif isinstance(sub.get("other"), str) and not entry.agent_nickname:
-                            entry.agent_nickname = str(sub["other"])
                 pid = str(ts_info.get("parent_thread_id") or pl.get("parent_thread_id") or "").strip()
                 if pid:
                     entry.parent_id = pid
@@ -749,42 +1878,70 @@ class CodexCollector:
                 elif ptype == "user_message" and not entry.first_prompt:
                     entry.first_prompt = sanitize_preview(str(pl.get("message") or ""))
                 elif ptype == "token_count":
+                    ts_str = str(obj.get("timestamp") or "")
+                    ep_ev = _parse_iso_epoch(ts_str)
+                    ep_ms = _parse_iso_epoch_ms(ts_str)
+                    if ep_ev <= 0:
+                        ep_ev = _safe_bounded_int(int(st.st_mtime), 0, _MAX_SAFE_EPOCH) or 0
+                        ep_ms = ep_ev * 1000
+                    rl_raw = pl.get("rate_limits")
+                    if isinstance(rl_raw, dict):
+                        rl_norm = _normalize_codex_rate_limit_record(
+                            rl_raw,
+                            ep_ev,
+                            observed_at_ms=ep_ms,
+                            line_seq=entry.line_seq,
+                            archived_file=archived_file,
+                            origin_path=path,
+                        )
+                        if rl_norm is not None:
+                            lid = rl_norm["limit_id"]
+                            if _should_replace_codex_rate_limit(entry.rate_limits.get(lid), rl_norm):
+                                entry.rate_limits[lid] = rl_norm
+
                     info = pl.get("info")
                     if not isinstance(info, dict):
                         continue
                     tot = info.get("total_token_usage")
                     if not isinstance(tot, dict):
                         continue
-                    sig = (
-                        int(tot.get("input_tokens") or 0),
-                        int(tot.get("cached_input_tokens") or 0),
-                        int(tot.get("cache_write_input_tokens") or 0),
-                        int(tot.get("output_tokens") or 0),
-                        int(tot.get("reasoning_output_tokens") or 0),
-                    )
+                    try:
+                        sig = (
+                            max(0, int(tot.get("input_tokens") or 0)),
+                            max(0, int(tot.get("cached_input_tokens") or 0)),
+                            max(0, int(tot.get("cache_write_input_tokens") or 0)),
+                            max(0, int(tot.get("output_tokens") or 0)),
+                            max(0, int(tot.get("reasoning_output_tokens") or 0)),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        continue
                     if entry.tot_seen and sig == entry.last_tot_sig:
                         continue
 
                     lt = info.get("last_token_usage")
-                    has_lt = isinstance(lt, dict) and (
-                        int(lt.get("input_tokens") or 0) > 0
-                        or int(lt.get("cached_input_tokens") or 0) > 0
-                        or int(lt.get("output_tokens") or 0) > 0
-                    )
-                    if (
-                        (not entry.tot_seen and has_lt)
-                        or any(sig[i] < entry.last_tot_sig[i] for i in range(5))
-                    ):
-                        lt_dict = lt if isinstance(lt, dict) else {}
-                        d_in_tot = int(lt_dict.get("input_tokens") or 0)
-                        d_cached = int(lt_dict.get("cached_input_tokens") or 0)
-                        d_out = int(lt_dict.get("output_tokens") or 0)
-                        d_reason = int(lt_dict.get("reasoning_output_tokens") or 0)
-                    else:
-                        d_in_tot = sig[0] - entry.last_tot_sig[0]
-                        d_cached = sig[1] - entry.last_tot_sig[1]
-                        d_out = sig[3] - entry.last_tot_sig[3]
-                        d_reason = sig[4] - entry.last_tot_sig[4]
+                    try:
+                        has_lt = isinstance(lt, dict) and (
+                            int(lt.get("input_tokens") or 0) > 0
+                            or int(lt.get("cached_input_tokens") or 0) > 0
+                            or int(lt.get("output_tokens") or 0) > 0
+                        )
+                        if (
+                            (not entry.tot_seen and has_lt)
+                            or any(sig[i] < entry.last_tot_sig[i] for i in range(5))
+                        ):
+                            lt_dict = lt if isinstance(lt, dict) else {}
+                            d_in_tot = max(0, int(lt_dict.get("input_tokens") or 0))
+                            d_cached = max(0, int(lt_dict.get("cached_input_tokens") or 0))
+                            d_out = max(0, int(lt_dict.get("output_tokens") or 0))
+                            d_reason = max(0, int(lt_dict.get("reasoning_output_tokens") or 0))
+                        else:
+                            d_in_tot = max(0, sig[0] - entry.last_tot_sig[0])
+                            d_cached = max(0, sig[1] - entry.last_tot_sig[1])
+                            d_out = max(0, sig[3] - entry.last_tot_sig[3])
+                            d_reason = max(0, sig[4] - entry.last_tot_sig[4])
+                        lt_in = max(0, int(lt.get("input_tokens") or 0)) if isinstance(lt, dict) else 0
+                    except (TypeError, ValueError, OverflowError):
+                        continue
 
                     entry.tot_seen = True
                     entry.last_tot_sig = sig
@@ -792,10 +1949,8 @@ class CodexCollector:
                     if d_uncached == 0 and d_cached == 0 and d_out == 0:
                         continue
 
-                    epoch = _parse_iso_epoch(str(obj.get("timestamp") or ""))
-                    if epoch <= 0:
-                        epoch = int(st.st_mtime)
-                    step_ctx = int(lt.get("input_tokens") or 0) or d_in_tot
+                    epoch = ep_ev
+                    step_ctx = lt_in or d_in_tot
                     if step_ctx > entry.peak_context_tokens:
                         entry.peak_context_tokens = step_ctx
                     entry.last_context_tokens = step_ctx
@@ -805,14 +1960,33 @@ class CodexCollector:
 
                     model = entry.current_model or default_model or "gpt-6.2-astra"
                     entry.steps.append(
-                        (epoch, model, d_uncached, d_cached, d_out, d_reason, step_ctx)
+                        (
+                            epoch,
+                            model,
+                            d_uncached,
+                            d_cached,
+                            d_out,
+                            d_reason,
+                            step_ctx,
+                            ep_ms,
+                            entry.line_seq,
+                            sig,
+                            path,
+                            entry.model_provider,
+                        )
                     )
 
         lru_set(self._rollouts, path, entry, _EXT_CACHE_MAX_ENTRIES)
         self._cache_dirty = True
         return entry
 
-    def collect(self, window: str = "5h", now_epoch: int | None = None) -> dict[str, Any]:
+    def collect(
+        self,
+        window: str = "5h",
+        now_epoch: int | None = None,
+        *,
+        refresh_quota: bool = False,
+    ) -> dict[str, Any]:
         now_sec = now_epoch if now_epoch is not None else int(time.time())
         win_key = window if window in self.WINDOWS else "5h"
         win_seconds = self.WINDOWS[win_key]
@@ -832,35 +2006,40 @@ class CodexCollector:
             active_locks, ps_procs = self._scan_active_locks_and_procs(default_provider)
 
             entries_by_sid: dict[str, _CodexRolloutCache] = {}
+            scanned_entries: list[_CodexRolloutCache] = []
             sess_root = os.path.join(self.codex_dir, "sessions")
             arch_root = os.path.join(self.codex_dir, "archived_sessions")
 
             paths_to_scan: list[tuple[str, bool]] = []
             if os.path.isdir(sess_root):
-                for p in glob.glob(os.path.join(sess_root, "**", "*.jsonl"), recursive=True):
+                for p in sorted(glob.glob(os.path.join(sess_root, "**", "*.jsonl"), recursive=True)):
                     paths_to_scan.append((p, False))
             if os.path.isdir(arch_root):
-                for p in glob.glob(os.path.join(arch_root, "*.jsonl")):
+                for p in sorted(glob.glob(os.path.join(arch_root, "*.jsonl"))):
                     paths_to_scan.append((p, True))
 
             seen_paths: set[str] = set()
             for p, is_arch in paths_to_scan:
                 seen_paths.add(p)
                 ent = self._update_rollout(p, is_arch, default_model)
-                if ent is None or not ent.session_id:
+                if ent is None:
+                    continue
+                scanned_entries.append(ent)
+                if not ent.session_id:
                     continue
                 prev = entries_by_sid.get(ent.session_id)
-                if prev is None or (len(ent.steps) > len(prev.steps)) or (
-                    len(ent.steps) == len(prev.steps) and prev.archived_file and not ent.archived_file
-                ):
+                if prev is None:
                     entries_by_sid[ent.session_id] = _CodexRolloutCache(
                         path=ent.path,
                         archived_file=ent.archived_file,
+                        ino=ent.ino,
                         mtime_ns=ent.mtime_ns,
                         size=ent.size,
                         offset=ent.offset,
+                        prefix_hash=ent.prefix_hash,
                         session_id=ent.session_id,
                         parent_id=ent.parent_id,
+                        forked_from_id=ent.forked_from_id,
                         depth=ent.depth,
                         agent_nickname=ent.agent_nickname,
                         agent_path=ent.agent_path,
@@ -869,14 +2048,19 @@ class CodexCollector:
                         current_model=ent.current_model,
                         first_prompt=ent.first_prompt,
                         meta_seen=ent.meta_seen,
+                        own_meta_seen=ent.own_meta_seen,
                         tot_seen=ent.tot_seen,
+                        line_seq=ent.line_seq,
                         last_tot_sig=ent.last_tot_sig,
                         last_context_tokens=ent.last_context_tokens,
                         peak_context_tokens=ent.peak_context_tokens,
                         context_history=list(ent.context_history),
                         steps=list(ent.steps),
                         colab_launches=list(ent.colab_launches),
+                        rate_limits=dict(ent.rate_limits),
                     )
+                else:
+                    entries_by_sid[ent.session_id] = _merge_same_session_entries(prev, ent)
             for stale_p in [k for k in list(self._rollouts.keys()) if k not in seen_paths]:
                 self._rollouts.pop(stale_p, None)
                 self._cache_dirty = True
@@ -913,10 +2097,14 @@ class CodexCollector:
 
         # Build parent map across JSONLs + SQLite thread_spawn_edges
         parent_of: dict[str, str] = {}
+        fork_parent_of: dict[str, str] = {}
         for sid, ent in entries_by_sid.items():
             pid = ent.parent_id or db_edges.get(sid, "")
             if pid and pid in entries_by_sid and pid != sid:
                 parent_of[sid] = pid
+            fk_id = ent.forked_from_id
+            if fk_id and fk_id in entries_by_sid and fk_id != sid:
+                fork_parent_of[sid] = fk_id
 
         def find_root(sid: str) -> str:
             seen: set[str] = set()
@@ -926,7 +2114,123 @@ class CodexCollector:
                 curr = parent_of[curr]
             return curr
 
-        all_epochs = [s[0] for ent in entries_by_sid.values() for s in ent.steps]
+        # Track raw file-level model_provider diversity per session_id so mixed-provider duplicate session_ids never cross-contaminate
+        file_provs_by_sid: dict[str, set[str]] = defaultdict(set)
+        file_prov_by_path: dict[str, str] = {}
+        for r_ent in scanned_entries:
+            fp_p = (r_ent.model_provider or "").strip()
+            file_prov_by_path[r_ent.path] = fp_p
+            if r_ent.session_id:
+                file_provs_by_sid[r_ent.session_id].add(fp_p.lower())
+
+        def _unmixed_session_provider(sid_q: str) -> str:
+            """Return unambiguous explicit provider for sid_q only when its rollout files do not conflict."""
+            provs = file_provs_by_sid.get(sid_q, set())
+            non_empty = {p for p in provs if p}
+            if len(non_empty) > 1:
+                return ""
+            if any(p != "openai" for p in non_empty):
+                return next(iter(non_empty)) if "" not in provs else ""
+            if len(non_empty) == 1 and "" not in provs:
+                return next(iter(non_empty))
+            # If any file omitted provider while another had an explicit provider, do not promote missing-provider files from sibling files
+            if sid_q in db_rows and db_rows[sid_q].get("model_provider"):
+                return str(db_rows[sid_q].get("model_provider") or "").strip()
+            return ""
+
+        def classify_provider_provenance(sid: str, direct_prov: str = "") -> str:
+            """Return 'official', 'third_party', or 'unknown' strictly from file/step-level & unambiguous lineage."""
+            cand_prov = (direct_prov or "").strip()
+            if not cand_prov:
+                cand_prov = _unmixed_session_provider(sid)
+            curr = sid
+            seen_p: set[str] = {sid}
+            while not cand_prov:
+                nxt = parent_of.get(curr) or fork_parent_of.get(curr) or db_edges.get(curr) or ""
+                if not nxt or nxt in seen_p:
+                    break
+                seen_p.add(nxt)
+                anc_p = _unmixed_session_provider(nxt)
+                if anc_p:
+                    cand_prov = anc_p
+                    break
+                curr = nxt
+            low_p = cand_prov.lower()
+            if low_p == "openai":
+                return "official"
+            if low_p:
+                return "third_party"
+            return "unknown"
+
+        # Deduplicate replayed ancestor step prefixes in forked sessions (preserving model/ms/sig identity)
+        def _fork_step_identity(s: tuple[Any, ...]) -> tuple[Any, ...]:
+            ep = int(s[0])
+            ep_ms = int(s[7]) if len(s) > 7 and s[7] else ep * 1000
+            tsig = tuple(s[9]) if len(s) > 9 and isinstance(s[9], (list, tuple)) else ()
+            return (ep_ms, str(s[1]), int(s[2]), int(s[3]), int(s[4]), int(s[5]), int(s[6]), tsig)
+
+        raw_step_counts_by_sid: dict[str, Counter[tuple[Any, ...]]] = {}
+        for sid, ent in entries_by_sid.items():
+            raw_step_counts_by_sid[sid] = Counter(_fork_step_identity(s) for s in ent.steps)
+
+        effective_steps_by_sid: dict[str, list[tuple[Any, ...]]] = {}
+        for sid, ent in entries_by_sid.items():
+            if sid not in fork_parent_of:
+                effective_steps_by_sid[sid] = ent.steps
+                continue
+            anc_budget: Counter[tuple[Any, ...]] = Counter()
+            curr_fk = fork_parent_of.get(sid, "")
+            seen_fk: set[str] = {sid}
+            while curr_fk and curr_fk not in seen_fk:
+                seen_fk.add(curr_fk)
+                anc_cnt = raw_step_counts_by_sid.get(curr_fk)
+                if anc_cnt:
+                    for k_st, cnt_v in anc_cnt.items():
+                        if cnt_v > anc_budget[k_st]:
+                            anc_budget[k_st] = cnt_v
+                curr_fk = fork_parent_of.get(curr_fk, "")
+            deduped: list[tuple[Any, ...]] = []
+            in_replay_prefix = True
+            for st_tup in ent.steps:
+                if in_replay_prefix:
+                    k_st = _fork_step_identity(st_tup)
+                    if anc_budget[k_st] > 0:
+                        anc_budget[k_st] -= 1
+                        continue
+                    in_replay_prefix = False
+                deduped.append(st_tup)
+            effective_steps_by_sid[sid] = deduped
+
+        # Merge rate_limits across ALL scanned rollouts (independent of 4096-entry LRU & strictly excluding third-party)
+        merged_rate_limits: dict[str, dict[str, Any]] = {}
+        for r_ent in scanned_entries:
+            if not r_ent.rate_limits:
+                continue
+            prov_cls = classify_provider_provenance(r_ent.session_id, r_ent.model_provider)
+            if prov_cls == "third_party":
+                continue
+            src_rank = 2 if prov_cls == "official" else 1
+            for lid, rl_rec in r_ent.rate_limits.items():
+                cand_rl = dict(rl_rec)
+                cand_rl["archived_file"] = bool(r_ent.archived_file)
+                cand_rl["source_rank"] = src_rank
+                if _should_replace_codex_rate_limit(merged_rate_limits.get(lid), cand_rl):
+                    merged_rate_limits[lid] = cand_rl
+
+        quota_source = "rollout_jsonl" if merged_rate_limits else "none"
+        is_official_cfg = (default_provider or "").strip().lower() in ("", "openai")
+        rpc_rate_limits = self._get_rpc_rate_limits(
+            force_refresh=refresh_quota,
+            is_official_provider=is_official_cfg,
+            now_sec=now_sec,
+        )
+        if rpc_rate_limits:
+            for lid, rl_rec in rpc_rate_limits.items():
+                if _should_replace_codex_rate_limit(merged_rate_limits.get(lid), rl_rec):
+                    merged_rate_limits[lid] = rl_rec
+                    quota_source = "app_server_rpc"
+
+        all_epochs = [s[0] for steps_l in effective_steps_by_sid.values() for s in steps_l]
         timeline_start, bucket_sec, num_buckets = _timeline_grid(all_epochs, win_key, now_sec)
         bucket_by_root: list[dict[str, float]] = [defaultdict(float) for _ in range(num_buckets)]
         bucket_totals: list[dict[str, Any]] = [
@@ -982,7 +2286,9 @@ class CodexCollector:
                 }
             )
 
-            for ep, mod, u_in, c_in, out_tok, r_tok, step_ctx in ent.steps:
+            eff_steps = effective_steps_by_sid.get(sid, ent.steps)
+            for st_row in eff_steps:
+                ep, mod, u_in, c_in, out_tok, r_tok, step_ctx = st_row[:7]
                 w = codex_weighted_equiv(mod, u_in, c_in, out_tok, step_ctx)
                 cost = estimate_codex_cost_usd(mod, u_in, c_in, out_tok, step_ctx)
                 all_in += u_in
@@ -1044,8 +2350,8 @@ class CodexCollector:
             agent_name = nick or (os.path.basename(apath) if apath else "subagent")
             title = raw_title or (f"{agent_name} ({sid[:6]})" if sid != rid else f"Codex {sid[:8]}")
 
-            first_ep = min((s[0] for s in ent.steps), default=int(db_r.get("created_at") or 0))
-            last_step_ep = max((s[0] for s in ent.steps), default=0)
+            first_ep = min((s[0] for s in eff_steps), default=int(db_r.get("created_at") or 0))
+            last_step_ep = max((s[0] for s in eff_steps), default=0)
             last_ep = max(last_step_ep, int(ent.mtime_ns // 1_000_000_000))
             recent_write = 0 <= (now_sec - int(ent.mtime_ns // 1_000_000_000)) <= 180
             is_active = (sid in active_locks) or recent_write
@@ -1309,18 +2615,47 @@ class CodexCollector:
             reverse=True,
         )
 
+        openai_steps: list[tuple[Any, ...]] = []
+        unknown_provider_epochs: list[int] = []
+        for sid in entries_by_sid:
+            eff_steps = effective_steps_by_sid.get(sid, [])
+            for st_item in eff_steps:
+                st_origin = str(st_item[10]) if len(st_item) > 10 else ""
+                st_prov = (
+                    str(st_item[11])
+                    if len(st_item) > 11 and st_item[11]
+                    else file_prov_by_path.get(st_origin, "")
+                )
+                prov_cls = classify_provider_provenance(sid, st_prov)
+                if prov_cls == "official":
+                    openai_steps.append(st_item)
+                elif prov_cls == "unknown":
+                    unknown_provider_epochs.append(
+                        int(st_item[7]) if len(st_item) > 7 and st_item[7] else int(st_item[0]) * 1000
+                    )
+
+        quota_summary = _build_codex_quota_summary(
+            merged_rate_limits,
+            openai_steps,
+            now_sec,
+            default_provider,
+            quota_source,
+            unknown_provider_epochs=unknown_provider_epochs,
+        )
+
         active_threads = [t for t in threads if t["is_active"]]
         g_prompt = tot_w_in + tot_w_cache
         g_hit = (tot_w_cache / g_prompt) if g_prompt > 0 else 0.0
 
         return {
-            "available": len(threads) > 0 or pruned_count > 0,
+            "available": len(threads) > 0 or pruned_count > 0 or quota_summary["available"],
             "activity": external_activity("Codex", nodes, active_locks, now_sec, live),
             "threads_complete": live["threads_complete"],
             "commands_complete": live["commands_complete"],
-            "model_provider": default_provider or "SSCT",
+            "model_provider": default_provider or "openai",
             "default_model": default_model,
             "ps_running_processes": ps_procs,
+            "quota": quota_summary,
             "summary": {
                 "root_thread_count": len(threads),
                 "active_terminal_count": len(active_threads),
@@ -1349,7 +2684,7 @@ class CodexCollector:
                 "by_model": dict(pruned_by_model),
                 "top_threads": pruned_top[:12],
             },
-            "diagnostics": self._build_diagnostics(threads),
+            "diagnostics": self._build_diagnostics(threads, quota_summary),
             "timeline": {
                 "bucket_seconds": bucket_sec,
                 "series": [{"id": tid, "title": id_to_title.get(tid, tid[:8])} for tid in top_ids],
@@ -1360,8 +2695,45 @@ class CodexCollector:
         }
 
     @staticmethod
-    def _build_diagnostics(threads: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _build_diagnostics(
+        threads: list[dict[str, Any]],
+        quota: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         alerts: list[dict[str, Any]] = []
+        q = quota if isinstance(quota, dict) else {}
+        if q.get("available") and q.get("is_official_provider", True):
+            active_buckets = [
+                b
+                for b in (q.get("buckets") or [])
+                if not b.get("is_stale_reset") and b.get("remaining_percent") is not None
+            ]
+            main_active = [b for b in active_buckets if b.get("is_main_pool")]
+            pool_buckets = main_active or active_buckets
+            low_b = min(
+                pool_buckets,
+                key=lambda b: float(b.get("remaining_percent", 100.0)),
+                default=None,
+            )
+            if low_b is not None:
+                rem_pct = float(low_b.get("remaining_percent", 100.0))
+                if q.get("rate_limit_reached") or rem_pct <= 5.0:
+                    alerts.append(
+                        {
+                            "severity": "high",
+                            "kind": "codex_quota_critical",
+                            "title": f"Codex {q.get('plan_label') or '订阅'} {low_b.get('label')} 仅剩 {rem_pct:.1f}%",
+                            "detail": "当前周期官方订阅配额即将触顶或已触发限流，建议控速、收敛并发子代理或等待窗口重置。",
+                        }
+                    )
+                elif rem_pct <= 20.0:
+                    alerts.append(
+                        {
+                            "severity": "medium",
+                            "kind": "codex_quota_low",
+                            "title": f"Codex {q.get('plan_label') or '订阅'} {low_b.get('label')} 余量偏低 ({rem_pct:.1f}%)",
+                            "detail": "当前周期已消耗超过 80% 配额，大规模任务请注意单步上下文体积与子代理扇出。",
+                        }
+                    )
         bloated = [t for t in threads if t["is_active"] and t["current_context_tokens"] >= 180_000]
         bloated.sort(key=lambda t: t["current_context_tokens"], reverse=True)
         if bloated:
@@ -1397,6 +2769,7 @@ class CodexCollector:
             "model_provider": "",
             "default_model": "",
             "ps_running_processes": 0,
+            "quota": _empty_codex_quota(),
             "summary": {
                 "root_thread_count": 0,
                 "active_terminal_count": 0,

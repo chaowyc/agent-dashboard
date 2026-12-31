@@ -201,11 +201,33 @@ export function renderAll() {
     const cdxCost = Number(d.summary.codex_est_cost_usd || 0);
     const cdxAllCost = Number(d.summary.codex_all_est_cost_usd || 0);
     const cdxCalls = Number(d.summary.codex_calls || 0);
-    cdxTabEl.textContent =
-      cdxActiveCnt > 0 || cdxCalls > 0
-        ? `${cdxActiveCnt} 活跃 · $${cdxCost.toFixed(2)}`
-        : "0 活跃";
-    cdxTabEl.title = `Codex 本地会话 API 等值参考：窗口 ~$${cdxCost.toFixed(2)} (${fmtHkd(cdxCost)}) · 累计 ~$${cdxAllCost.toFixed(2)}`;
+    const cq = (d.codex && d.codex.quota) || {};
+    const cqBuckets = Array.isArray(cq.buckets) ? cq.buckets : [];
+    const mainBuckets = cqBuckets.filter((b) => b && b.is_main_pool !== false);
+    const poolBuckets = mainBuckets.length > 0 ? mainBuckets : cqBuckets;
+    const freshBuckets = poolBuckets.filter(
+      (b) => !b.is_stale_reset && b.remaining_percent != null && Number.isFinite(Number(b.remaining_percent))
+    );
+    if (cq.available && cq.is_official_provider !== false && freshBuckets.length > 0) {
+      const minRem = freshBuckets.reduce(
+        (acc, b) => Math.min(acc, Number(b.remaining_percent)),
+        100
+      );
+      cdxTabEl.textContent = `${cdxActiveCnt} 活跃 · ${Math.round(minRem)}%`;
+      cdxTabEl.title = `Codex ${cq.plan_label || "订阅"} 配额剩余 ${minRem.toFixed(1)}% · 窗口 API 等值 ~$${cdxCost.toFixed(2)} (${fmtHkd(cdxCost)}) · 累计 ~$${cdxAllCost.toFixed(2)}`;
+    } else if (cq.available && cq.is_official_provider !== false && poolBuckets.some((b) => b.is_stale_reset)) {
+      cdxTabEl.textContent = `${cdxActiveCnt} 活跃 · 待刷新`;
+      cdxTabEl.title = `Codex ${cq.plan_label || "订阅"} 配额重置时间已过，待新调用同步余量 · 窗口 API 等值 ~$${cdxCost.toFixed(2)} (${fmtHkd(cdxCost)})`;
+    } else if (cq.available && cq.is_official_provider !== false && cq.credits && cq.credits.unlimited) {
+      cdxTabEl.textContent = `${cdxActiveCnt} 活跃 · ∞`;
+      cdxTabEl.title = `Codex ${cq.plan_label || "订阅"} Unlimited Credits · 窗口 API 等值 ~$${cdxCost.toFixed(2)} (${fmtHkd(cdxCost)})`;
+    } else {
+      cdxTabEl.textContent =
+        cdxActiveCnt > 0 || cdxCalls > 0
+          ? `${cdxActiveCnt} 活跃 · $${cdxCost.toFixed(2)}`
+          : "0 活跃";
+      cdxTabEl.title = `Codex 本地会话 API 等值参考：窗口 ~$${cdxCost.toFixed(2)} (${fmtHkd(cdxCost)}) · 累计 ~$${cdxAllCost.toFixed(2)}`;
+    }
   }
 
   const dshTabEl = document.getElementById("tab-badge-deepseek");

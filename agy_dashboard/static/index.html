@@ -830,9 +830,13 @@
     <main id="page-codex" class="page-view" hidden>
       <section class="quota-section">
         <div class="section-label-row">
-          <span class="section-label">🤖 Codex 本地会话 Token 与费用估算 (<code>~/.codex/sessions &amp; state_5.sqlite</code>)</span>
+          <span class="section-label">🤖 Codex 订阅配额余量与本地通道概览 (<code>~/.codex/sessions &amp; state_5.sqlite</code>)</span>
           <span class="quota-meta" id="cdx-meta">正在读取本地 Codex 会话与子代理树…</span>
         </div>
+        <div class="quota-grid cdx-quota-grid" id="cdx-quota-grid">
+          <div class="quota-card skeleton">正在读取 Codex 订阅配额余量…</div>
+        </div>
+        <div class="quota-capacity-grid cdx-capacity-grid" id="cdx-capacity-grid" hidden></div>
         <div class="quota-grid cdx-info-grid" id="cdx-info-grid">
           <div class="quota-card skeleton">正在读取 Codex 通道配置与滚存数据…</div>
         </div>
@@ -842,7 +846,7 @@
 
       <section class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">窗口等效消耗 <span class="info-hint" title="以 Carbon $4/$20 为 1.0x 基准，按 GPT-6.2/6.1/5.6/Kimi 官方定价权重折算">ⓘ</span></div>
+          <div class="kpi-label">窗口等效消耗 <span class="info-hint" title="以 Carbon $4/$20 为 1.0x 基准，按 GPT-6.3/6.2/6.1/5.4/Kimi 官方定价权重折算">ⓘ</span></div>
           <div class="kpi-value" id="cdx-kpi-weighted">—</div>
           <div class="kpi-sub" id="cdx-kpi-cost-sub">—</div>
         </div>

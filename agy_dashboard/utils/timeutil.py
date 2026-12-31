@@ -5,8 +5,11 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 
+_MAX_SAFE_UTC_EPOCH = 4_102_444_800  # 2100-01-01T00:00:00Z
+
+
 def parse_iso_utc(ts: str) -> int:
-    """Convert strict ISO-8601 timestamp string to UTC epoch seconds (0 on failure)."""
+    """Convert strict ISO-8601 timestamp string to UTC epoch seconds (0 on failure or out-of-range)."""
     if not ts:
         return 0
     try:
@@ -16,7 +19,25 @@ def parse_iso_utc(ts: str) -> int:
             dt = datetime.fromisoformat(ts)
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-        return int(dt.timestamp())
+        ep = int(dt.timestamp())
+        return ep if 0 <= ep <= _MAX_SAFE_UTC_EPOCH else 0
+    except Exception:
+        return 0
+
+
+def parse_iso_utc_ms(ts: str) -> int:
+    """Convert strict ISO-8601 timestamp string to UTC epoch milliseconds (0 on failure or out-of-range)."""
+    if not ts:
+        return 0
+    try:
+        if ts.endswith("Z"):
+            dt = datetime.fromisoformat(ts[:-1] + "+00:00")
+        else:
+            dt = datetime.fromisoformat(ts)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        ms = round(dt.timestamp() * 1000)
+        return int(ms) if 0 <= ms <= _MAX_SAFE_UTC_EPOCH * 1000 else 0
     except Exception:
         return 0
 

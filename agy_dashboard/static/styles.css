@@ -1259,12 +1259,25 @@ code {
   gap: 12px;
 }
 
+.cdx-quota-grid {
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  margin-bottom: 10px;
+}
+
+.cdx-capacity-grid {
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  margin-top: 0;
+  margin-bottom: 10px;
+}
+
 .cdx-info-grid {
   grid-template-columns: repeat(3, minmax(220px, 1fr));
 }
 
 @media (max-width: 980px) {
   .quota-capacity-grid { grid-template-columns: 1fr; }
+  .cdx-quota-grid { grid-template-columns: 1fr; }
+  .cdx-capacity-grid { grid-template-columns: 1fr; }
   .cdx-info-grid { grid-template-columns: 1fr; }
 }
 
