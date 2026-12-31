@@ -388,7 +388,17 @@ Returns a compact, secret-redacted fleet overview covering Pending Approvals, Aw
       "cloud_available": true,
       "ccu": { "balance": 95.2, "burn_rate_hourly": 13.0, "runway_hours": 7.3, ... },
       "fleet": { "active_count": 1, "slots_used": 1, "slots_limit": 5, ... },
-      "active_vms": [ ... ],
+      "active_vms": [
+        {
+          "name": "exp-gpu",
+          "accelerator": "A100",
+          "tasks": [
+            { "role": "owner", "run_id": "...", "phase": "running", "name": "baseline", "step": 37, "sync": "drive", "updated_epoch": 1796420000 },
+            { "role": "parallel", "run_id": "...", "phase": "running", "name": "ablation", "step": 12, "sync": "drive", "updated_epoch": 1796420000 }
+          ],
+          "stages": [ ... ]
+        }
+      ],
       "agent_jobs": [ ... ],
       "agent_jobs_total_count": 1,
       "history_total_count": 12

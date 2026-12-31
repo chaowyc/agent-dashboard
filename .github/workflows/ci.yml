@@ -100,7 +100,7 @@ jobs:
 
       - name: Run Node frontend & plugin tests
         run: |
-          node --test tests/test_stats_refresh.mjs tests/test_mcp_bridge.mjs tests/test_fingerprint.mjs tests/test_codex_quota.mjs integrations/feishu/deepseek/plugin.test.js
+          node --test tests/test_stats_refresh.mjs tests/test_mcp_bridge.mjs tests/test_fingerprint.mjs tests/test_codex_quota.mjs tests/test_colab_tasks.mjs integrations/feishu/deepseek/plugin.test.js
 
       - name: Build wheel, assert package contents & verify out-of-repo Stop hook
         run: |

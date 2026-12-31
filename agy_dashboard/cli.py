@@ -253,10 +253,16 @@ def render_cli_report(
             owner = f"-> {vm['thread_title']}" if vm.get("thread_title") else ""
             procs = vm.get("gpu_procs") or []
             proc_tag = f"  {DIM}procs:{len(procs)}({procs[0]['name']}){RESET}" if procs else ""
+            vm_tasks = vm.get("tasks") or []
+            if len(vm_tasks) > 1:
+                run_t = sum(1 for t in vm_tasks if isinstance(t, dict) and t.get("phase") == "running")
+                task_tag = f"  {MAGENTA}tasks:{run_t}/{len(vm_tasks)}{RESET}"
+            else:
+                task_tag = ""
             lines.append(
                 f"   {st_icon} {BOLD}[{vm['name']}]{RESET} {sku:<10} {DIM}{vm['region']:<15}{RESET} "
                 f"GPU:{util_s}  VRAM:{vram_s}  {DIM}{tp_s:<10}{RESET} "
-                f"Up:{fmt_dur(vm['uptime_sec']):<6} {YELLOW}{vm['est_ccu_per_hr']:>5.2f} CCU/h{RESET} (~{vm['est_ccu_burned']:.1f} CCU)  {CYAN}{owner}{RESET}{proc_tag}"
+                f"Up:{fmt_dur(vm['uptime_sec']):<6} {YELLOW}{vm['est_ccu_per_hr']:>5.2f} CCU/h{RESET} (~{vm['est_ccu_burned']:.1f} CCU)  {CYAN}{owner}{RESET}{proc_tag}{task_tag}"
             )
         by_th = ccu.get("by_thread") or []
         if by_th:
@@ -298,6 +304,25 @@ def render_cli_report(
                 f"   {pipe_str}  {BOLD}[{job['session']}]{RESET}{att_tag} [{step_cur}/6] {job.get('overall_label') or job.get('phase')} "
                 f"{DIM}({job.get('sku_label') or '—'} | {sync_tag}{sub_tag}){RESET}{CYAN}{owner_s}{RESET}{prog_tag}"
             )
+            job_tasks = [t for t in (job.get("tasks") or []) if isinstance(t, dict)]
+            if len(job_tasks) > 1:
+                shown_tasks = job_tasks[:6]
+                for idx_t, t_item in enumerate(shown_tasks):
+                    branch = "└─" if (idx_t == len(shown_tasks) - 1 and len(job_tasks) <= 6) else "├─"
+                    role_lbl = "owner" if t_item.get("role") == "owner" else "parallel"
+                    t_phase = str(t_item.get("phase") or "pending")
+                    t_sync = str(t_item.get("sync") or "pending")
+                    t_warn = t_sync in ("error", "retry") or t_phase in ("failed", "stale", "lost")
+                    p_col = RED if t_phase in ("failed", "lost") else (YELLOW if t_warn else (GREEN if t_phase in ("running", "done") else DIM))
+                    t_step = t_item.get("step")
+                    step_lbl = f" step:{t_step}" if type(t_step) is int and t_step >= 0 else ""
+                    t_name = str(t_item.get("name") or t_item.get("run_id") or "?")[:28]
+                    lines.append(
+                        f"      {DIM}{branch}{RESET} [{role_lbl}] {BOLD}{t_name}{RESET}"
+                        f"{CYAN}{step_lbl}{RESET}  {p_col}{t_phase} · {t_sync}{RESET}"
+                    )
+                if len(job_tasks) > 6:
+                    lines.append(f"      {DIM}└─ ... +{len(job_tasks) - 6} more tasks on GPU{RESET}")
         lines.append("─" * min(term_w, 118))
 
     # KPI summary line

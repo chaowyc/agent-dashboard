@@ -7,14 +7,18 @@ try:
 except ImportError:  # pragma: no cover - Windows compatibility guard
     fcntl = None  # type: ignore[assignment]
 import glob
+import itertools
 import json
+import math
 import os
 import re
+import stat
 import threading
 import time
 from bisect import bisect_left
 from collections import OrderedDict
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
@@ -35,6 +39,179 @@ from .utils import (
     resolve_default_data_dir,
     run_cmd_pg,
 )
+
+
+def _read_task_json(path: Path) -> tuple[dict[str, Any] | None, int]:
+    """Read a bounded <=64 KiB regular JSON object file without following leaf symlinks."""
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(path), flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 65536:
+            return None, 0
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return None, 0
+        value = json.loads(raw)
+        return (value, int(st.st_mtime)) if isinstance(value, dict) else (None, 0)
+    except (OSError, ValueError, RecursionError):
+        return None, 0
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _coerce_nonneg_num(value: Any, default: float) -> float:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(num) or num < 0:
+        return default
+    return num
+
+
+def _owner_local_progress(local_out: str, min_epoch: int = 0) -> dict[str, Any]:
+    """Fallback owner step progress from `<local_out>/progress.json` when stdout tail rolled past JSON events."""
+    clean = str(local_out or "").rstrip("/\\")
+    if not clean or "\x00" in clean:
+        return {}
+    out = Path(clean)
+    try:
+        if not out.is_absolute() or ".." in out.parts or out.is_symlink() or not out.is_dir():
+            return {}
+    except OSError:
+        return {}
+    payload, mtime = _read_task_json(out / "progress.json")
+    if not payload or (min_epoch > 0 and mtime < min_epoch - 30):
+        return {}
+    step = payload.get("step")
+    if type(step) is not int or step < 0:
+        return {}
+    tag = str(payload.get("tag") or payload.get("name") or "").strip()
+    return {"step": step, "name": redact_secrets(tag)[:96] if tag else ""}
+
+
+def _parallel_tasks(
+    state_dir: str,
+    now_sec: int,
+    known_owners: set[tuple[str, str]] | None = None,
+) -> dict[tuple[str, str], list[dict[str, Any]]]:
+    """Group mirrored workers by exact owner. A worker has no VM or CCU lifecycle of its own."""
+    staged: dict[tuple[str, str], list[tuple[tuple[int, str, str], dict[str, Any]]]] = {}
+    if not state_dir:
+        return {}
+    parallel_root = Path(state_dir) / "parallel"
+    try:
+        if parallel_root.is_symlink() or not parallel_root.is_dir():
+            return {}
+    except OSError:
+        return {}
+
+    if known_owners is not None:
+        if not known_owners:
+            return {}
+        candidate_sessions = sorted({sess for sess, _ in known_owners if sess and not sess.startswith(".")})
+        sess_dirs = [parallel_root / sess for sess in candidate_sessions]
+    else:
+        try:
+            sess_dirs = sorted(parallel_root.iterdir())
+        except OSError:
+            return {}
+
+    for sess_dir in sess_dirs:
+        session = sess_dir.name
+        if not session or session.startswith("."):
+            continue
+        try:
+            if sess_dir.is_symlink() or not sess_dir.is_dir():
+                continue
+            index_files = sorted(sess_dir.glob("*.json"))
+        except OSError:
+            continue
+        for index in index_files:
+            run_id = index.stem
+            if not run_id or run_id.startswith("."):
+                continue
+            rec, idx_mtime = _read_task_json(index)
+            if not rec:
+                continue
+            owner = rec.get("owner")
+            if not isinstance(owner, str) or not owner or owner == run_id:
+                continue
+            if rec.get("session") != session or rec.get("run_id") != run_id:
+                continue
+            if known_owners is not None and (session, owner) not in known_owners:
+                continue
+            raw_out = str(rec.get("local_out") or "").rstrip("/\\")
+            if not raw_out or "\x00" in raw_out:
+                continue
+            out = Path(raw_out)
+            try:
+                if not out.is_absolute() or out.name != run_id or ".." in out.parts or out.is_symlink():
+                    continue
+            except OSError:
+                continue
+            identity, _ = _read_task_json(out / "parallel_run.json")
+            if identity is not None and any(identity.get(k) != rec[k] for k in ("owner", "session", "run_id")):
+                continue
+            progress, progress_mtime = _read_task_json(out / "progress.json") if identity is not None else (None, 0)
+            final, final_mtime = (
+                _read_task_json(out / f"_colab_run_manifest_{session}.json") if identity is not None else (None, 0)
+            )
+            if final is not None and (
+                final.get("run_id") != run_id or final.get("session") not in (None, session)
+            ):
+                continue
+
+            started_ep = int(_coerce_nonneg_num(rec.get("started_epoch"), 0.0))
+            updated_ep = int(_coerce_nonneg_num(rec.get("updated_epoch"), 0.0))
+            base_ep = started_ep or updated_ep or idx_mtime
+            interval_sec = _coerce_nonneg_num(rec.get("interval"), 60.0)
+            stale_window = max(240, min(86400, int(4.0 * interval_sec)))
+
+            if final is not None:
+                stamp = final_mtime or updated_ep or base_ep
+                ok_exit = type(final.get("exit_code")) is int and final.get("exit_code") == 0
+                phase = "done" if (ok_exit and not final.get("missing_expected_files")) else "failed"
+            elif progress is not None:
+                stamp = progress_mtime or updated_ep or base_ep
+                phase = "stale" if (now_sec - stamp > stale_window) else "running"
+            else:
+                stamp = base_ep
+                phase = "stale" if (stamp > 0 and now_sec - stamp > stale_window) else "pending"
+
+            step = progress.get("step") if isinstance(progress, dict) else None
+            raw_sync = rec.get("sync")
+            sync = raw_sync if isinstance(raw_sync, str) and raw_sync else ("local" if identity is not None else "pending")
+            name = redact_secrets(str(rec.get("name") or out.parent.name))[:96]
+            sort_key = (started_ep or base_ep, name, run_id)
+            staged.setdefault((session, owner), []).append(
+                (
+                    sort_key,
+                    {
+                        "run_id": run_id,
+                        "role": "parallel",
+                        "phase": phase,
+                        "name": name,
+                        "step": step if type(step) is int and step >= 0 else None,
+                        "sync": sync if sync in ("drive", "local", "retry", "error") else "pending",
+                        "updated_epoch": int(stamp),
+                    },
+                )
+            )
+    return {
+        key: [item for _, item in sorted(entries, key=lambda pair: pair[0])]
+        for key, entries in staged.items()
+    }
 
 
 def extract_region_from_url(url: str) -> str:
@@ -281,6 +458,9 @@ class ColabMonitor:
                 if sub == "_reap-if-idle":
                     return "warm_reaper", sub
                 if sub == "run":
+                    opt_tokens = itertools.takewhile(lambda t: t != "--", tokens[idx + 1 :])
+                    if any(t.split("=", 1)[0] == "--alongside-run" for t in opt_tokens):
+                        return "parallel", sub
                     return "runner", sub
                 return "other", sub
 
@@ -1386,6 +1566,7 @@ class ColabMonitor:
                         "backoff_sleep": False,
                         "rclone_push_error": "",
                         "latest_progress_line": "",
+                        "training_progress": {},
                         "log_tail": [],
                     }
                 slice_lines = text_lines[match_start:match_end]
@@ -1490,6 +1671,7 @@ class ColabMonitor:
 
         # Scan backwards for real training/execution stdout progress line & curated non-HB log tail
         latest_progress_line = ""
+        training_progress = {}
         tail_preview: list[str] = []
         for raw_ln in reversed(slice_lines):
             s = raw_ln.strip()
@@ -1497,6 +1679,16 @@ class ColabMonitor:
                 continue
             is_hb = "[COLAB-RUN-HB]" in s
             is_meta_json = "[COLAB-RUN-INIT]" in s or "[COLAB-RUN-STAGE]" in s or "[COLAB-RUN-DONE]" in s
+            if not training_progress and not is_hb and not is_meta_json and s.startswith("{") and '"step"' in s:
+                try:
+                    event = json.loads(s)
+                    if isinstance(event, dict) and type(event.get("step")) is int and event["step"] >= 0:
+                        training_progress = {
+                            "step": event["step"],
+                            "name": redact_secrets(str(event.get("tag") or event.get("name") or ""))[:96],
+                        }
+                except (ValueError, RecursionError):
+                    pass
             if not is_hb and len(tail_preview) < 14:
                 tail_preview.append(redact_secrets(s)[:220])
             if (
@@ -1528,6 +1720,7 @@ class ColabMonitor:
             "backoff_sleep": backoff_sleep,
             "rclone_push_error": rclone_push_error,
             "latest_progress_line": latest_progress_line,
+            "training_progress": training_progress,
             "log_tail": tail_preview,
         }
 
@@ -3992,8 +4185,15 @@ class ColabMonitor:
         all_pids = ps_info.get("all_pids") or set()
         agent_jobs_all: list[dict[str, Any]] = []
         covered_vm_keys: set[str] = set()
+        all_cr_records = list(cr_states.values()) + cr_history
+        known_owners = {
+            (str(r.get("session") or ""), str(r.get("run_id") or ""))
+            for r in all_cr_records
+            if r.get("session") and r.get("run_id")
+        }
+        parallel = _parallel_tasks(self.colab_run_state_dir, now_sec, known_owners=known_owners)
 
-        for cr_rec in (list(cr_states.values()) + cr_history):
+        for cr_rec in all_cr_records:
             sname = cr_rec["session"]
             run_id = str(cr_rec.get("run_id") or "")
             is_latest = bool(cr_rec.get("is_latest_for_session", True))
@@ -4120,12 +4320,54 @@ class ColabMonitor:
                 est_ccu_burned=job_ccu_burned,
                 in_session_store=(sname in session_store_names if has_local_store else None),
             )
+            children = parallel.get((sname, run_id))
+            if children:
+                progress = runner_hints.get("training_progress") or _owner_local_progress(
+                    job["local_out"], min_epoch=cr_st or cr_upd
+                )
+                sync = "pending"
+                if job["sync_issue"]:
+                    sync = "error"
+                elif job["host_pulled_seq"] > job["gdrive_synced_seq"]:
+                    sync = "local"
+                elif job["gdrive_synced_seq"]:
+                    sync = "drive"
+                owner_base = os.path.basename(str(job["local_out"] or "").rstrip("/\\"))
+                owner_name = (
+                    progress.get("name")
+                    or (redact_secrets(owner_base)[:96] if owner_base else "")
+                    or sname
+                )
+                owner_vm_dead = bool(job.get("vm_released")) or (
+                    matched_vm is None
+                    and (not job["is_live"] or job["overall_state"] in ("ended", "failed", "lost"))
+                )
+                resolved_children: list[dict[str, Any]] = []
+                for child in children:
+                    c_copy = dict(child)
+                    if owner_vm_dead and c_copy["phase"] in ("running", "pending", "stale"):
+                        c_copy["phase"] = "lost"
+                    resolved_children.append(c_copy)
+                job["tasks"] = [
+                    {
+                        "role": "owner",
+                        "run_id": run_id,
+                        "phase": job["overall_state"],
+                        "name": owner_name,
+                        "step": progress.get("step"),
+                        "sync": sync,
+                        "updated_epoch": cr_upd or cr_st,
+                    },
+                    *resolved_children,
+                ]
             agent_jobs_all.append(job)
 
             if matched_vm is not None:
                 vm_key = matched_vm.get("endpoint") or f"name:{matched_vm.get('name')}"
                 covered_vm_keys.add(vm_key)
                 matched_vm["stages"] = job["stages"]
+                if children:
+                    matched_vm["tasks"] = [dict(t) for t in job["tasks"]]
                 matched_vm["colab_run"] = {
                     "run_id": job["run_id"],
                     "attempt": job["attempt"],

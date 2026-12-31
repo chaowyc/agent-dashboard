@@ -26,6 +26,33 @@ export function lcStepIcon(status, stepNum) {
   return String(stepNum || "");
 }
 
+export function isGpuTaskWarn(task) {
+  if (!task || typeof task !== "object") return false;
+  return ["error", "retry"].includes(task.sync) || ["failed", "stale", "lost"].includes(task.phase);
+}
+
+export function renderGpuTasks(tasks, nowSec) {
+  if (!Array.isArray(tasks) || tasks.length < 2) return "";
+  const phases = {
+    running: "运行中", done: "已完成", ended: "已结束", failed: "失败", stale: "进度待确认",
+    pending: "等首个快照", bootstrapping: "启动中", teardown: "收尾中", hold: "保留中", lost: "失联",
+  };
+  const syncLabels = { drive: "已到 Drive", local: "已到 Mac", retry: "回传重试", error: "同步告警" };
+  const running = tasks.filter(t => t.phase === "running").length;
+  const rows = tasks.map(t => {
+    const warn = isGpuTaskWarn(t);
+    const step = Number.isInteger(t.step) ? `第 ${t.step.toLocaleString("zh-CN")} 步` : "—";
+    const label = t.role === "owner" ? "主任务" : "并行";
+    return `<li class="gpu-task${warn ? " gpu-task-warn" : ""}">
+      <div class="gpu-task-name" title="${escHtml(t.run_id)}"><span>${label}</span>${escHtml(t.name)}</div>
+      <span class="gpu-task-step">${step}</span>
+      <span class="gpu-task-status">${escHtml(phases[t.phase] || t.phase)} · ${escHtml(syncLabels[t.sync] || "待同步")}</span>
+      <span class="gpu-task-time" title="${escHtml(fmtFullDateTime(t.updated_epoch))}">${fmtAgo(t.updated_epoch, nowSec)}</span>
+    </li>`;
+  });
+  return `<section class="gpu-tasks"><header>同卡任务 · ${running} / ${tasks.length} 运行中</header><ul>${rows.join("")}</ul></section>`;
+}
+
 export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
   const listEl = document.getElementById("colab-jobs-list");
   if (!listEl || !colab) return;
@@ -40,7 +67,8 @@ export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
     Boolean(j.process_lost) ||
     Boolean(j.keep_warm_unreleased) ||
     j.overall_state === "failed" ||
-    j.overall_state === "lost";
+    j.overall_state === "lost" ||
+    (Array.isArray(j.tasks) && j.tasks.some((t) => t.role === "parallel" && isGpuTaskWarn(t)));
 
   const counts = {
     all: rawJobs.length,
@@ -76,7 +104,17 @@ export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
     const parts = [];
     if (fleet.grabbing_count) parts.push(`${fleet.grabbing_count} 抢卡排队`);
     if (fleet.bootstrapping_count) parts.push(`${fleet.bootstrapping_count} 启动中`);
-    if (fleet.running_count) parts.push(`${fleet.running_count} 实验中`);
+    if (fleet.running_count) {
+      const liveRunningJobs = (colab.agent_jobs_all || colab.agent_jobs || []).filter(
+        (j) => Boolean(j.is_live) && j.overall_state === "running"
+      );
+      const taskHolders = liveRunningJobs.length ? liveRunningJobs : (colab.active_vms || []);
+      const parallel = taskHolders.reduce(
+        (count, item) => count + (item.tasks || []).filter((t) => t.role === "parallel" && t.phase === "running").length,
+        0
+      );
+      parts.push(parallel ? `${fleet.running_count} 台运行 · ${fleet.running_count + parallel} 个任务` : `${fleet.running_count} 实验中`);
+    }
     if (fleet.teardown_count) parts.push(`${fleet.teardown_count} 终态收尾`);
     if (fleet.warm_hold_count) parts.push(`${fleet.warm_hold_count} 暖保留`);
     const summaryTxt = parts.length
@@ -109,6 +147,7 @@ export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
       j.local_out,
       j.rclone_push_error,
       j.last_error,
+      ...(j.tasks || []).flatMap(t => [t.name, t.run_id]),
       ...(j.stages || []).map((st) => `${st.label} ${st.summary}`),
     ]
       .filter(Boolean)
@@ -396,6 +435,7 @@ export function renderColabLifecycle(colab, nowSec, winKey = "5h") {
             </div>
           </div>
           <div class="lifecycle-stepper">${stepsHtml}</div>
+          ${renderGpuTasks(j.tasks, nowSec)}
           <div class="lifecycle-meta-bar">
             <div class="lifecycle-meta-left">${metaParts.join("") || "<span>—</span>"}</div>
             ${actBtns.length ? `<div class="vm-actions-group">${actBtns.join("")}</div>` : ""}
@@ -917,7 +957,8 @@ export function renderColab(colab, nowSec, winKey = "5h") {
           Number(vm.gpu_util_pct) === 0 &&
           Number(vm.vram_used_mib || 0) < 512 &&
           vm.uptime_sec >= 300;
-        const warnCls = noKeepalive || zeroGpu ? "vm-warn" : isWarmHold ? "vm-hold" : "";
+        const hasTaskWarn = Array.isArray(vm.tasks) && vm.tasks.some((t) => t.role === "parallel" && isGpuTaskWarn(t));
+        const warnCls = noKeepalive || zeroGpu || hasTaskWarn ? "vm-warn" : isWarmHold ? "vm-hold" : "";
 
         const skuCls = vm.accelerator === "H100" ? "sku-h100" : vm.accelerator === "T4" ? "sku-t4" : "";
         const shapeTag =
@@ -1107,10 +1148,11 @@ export function renderColab(colab, nowSec, winKey = "5h") {
 
             <div class="vm-meta-row">
               <span>${kaText}</span>
-              <span>${escHtml(sysParts.join(" · "))} ${driveBadge}</span>
+              <span>${escHtml(sysParts.join(" · "))} ${vm.tasks?.length > 1 ? "" : driveBadge}</span>
             </div>
 
             ${procsHtml}
+            ${renderGpuTasks(vm.tasks, nowSec)}
             ${miniStepperHtml}
             ${progressHtml}
 

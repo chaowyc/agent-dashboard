@@ -1461,6 +1461,7 @@ class MobileGateway:
                     "thread_title": v.get("thread_title") or "",
                     "thread_provider": v.get("thread_provider") or "",
                     "colab_run": v.get("colab_run"),
+                    "tasks": [dict(t) for t in (v.get("tasks") or [])[:32] if isinstance(t, dict)],
                     "stages": v.get("stages") or [],
                 }
             )
@@ -1473,6 +1474,8 @@ class MobileGateway:
             j_copy = dict(j)
             j_copy.pop("tail_lines", None)
             j_copy.pop("cmd", None)
+            if "tasks" in j_copy:
+                j_copy["tasks"] = [dict(t) for t in (j_copy.get("tasks") or [])[:32] if isinstance(t, dict)]
             jobs_out.append(j_copy)
         return _redact_mobile_value(
             {

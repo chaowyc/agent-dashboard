@@ -10,6 +10,7 @@ import time
 import unittest
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from agy_dashboard.colab_monitor import ColabMonitor
 
@@ -19,6 +20,261 @@ COLAB_RUN_PY = os.path.expanduser("~/.local/share/uv/tools/google-colab-cli/bin/
 
 
 class ColabRunIntegrationTestCase(unittest.TestCase):
+    def test_parallel_worker_is_scoped_to_one_owner_and_one_vm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            now = int(time.time())
+            session = "test-gpu"
+            (root / "sessions.json").write_text(json.dumps({
+                session: dict(name=session, endpoint="gpu-1", accelerator="T4", variant="GPU"),
+            }))
+            state = root / "state"
+            index = state / "parallel" / session
+            index.mkdir(parents=True)
+            log = root / "owner.log"
+            log.write_text('{"step": 37, "tag": "baseline"}\n')
+            (state / f"{session}.json").write_text(json.dumps(dict(
+                session=session, run_id="owner", phase="RUNNING", pid=os.getpid(),
+                log_file=str(log), allocated_gpu="T4", updated_utc=datetime.now(timezone.utc).isoformat(),
+            )))
+            mon = ColabMonitor(cli_dir=tmpdir, colab_dir=tmpdir, cache_path=str(root / "cache.json"),
+                               ledger_path=str(root / "ledger.jsonl"), enable_cloud_probe=False,
+                               colab_run_state_dir=str(state))
+
+            def collect():
+                return mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+
+            baseline = collect()
+            for key, owner in [("old", "previous"), ("trial", "owner"), ("invalid", "owner")]:
+                out = root / key
+                out.mkdir()
+                info = dict(session=session, owner=owner, run_id=key)
+                (index / f"{key}.json").write_text(json.dumps(dict(info, local_out=str(out), name=key, sync="drive")))
+                if key == "invalid":
+                    info["owner"] = "other"
+                (out / "parallel_run.json").write_text(json.dumps(info))
+                (out / "progress.json").write_text('{"step": 7}')
+            result = collect()
+            self.assertEqual(result["fleet"]["slots_used"], 1)
+            self.assertEqual(len(result["agent_jobs_all"]), 1)
+            vm = result["active_vms"][0]
+            self.assertEqual(vm["est_ccu_per_hr"], baseline["active_vms"][0]["est_ccu_per_hr"])
+            self.assertEqual([(t["run_id"], t["step"]) for t in vm["tasks"]], [("owner", 37), ("trial", 7)])
+            self.assertEqual(vm["tasks"], result["agent_jobs_all"][0]["tasks"])
+            (root / "trial" / f"_colab_run_manifest_{session}.json").write_text('{"run_id":"trial","exit_code":1}')
+            self.assertEqual(collect()["active_vms"][0]["tasks"][1]["phase"], "failed")
+
+    def test_parallel_tasks_edge_cases_ordering_symlinks_and_dead_vm_reconciliation(self) -> None:
+        from agy_dashboard.cli import render_cli_report
+
+        # 1. `--` boundary: remote command arguments after `--` must never demote owner runner to `parallel`
+        self.assertEqual(
+            ColabMonitor._classify_colab_cmd(
+                "/Users/test/.local/bin/colab-run run -s gpu1 --alongside-run=own1 -- python3 train.py"
+            ),
+            ("parallel", "run"),
+        )
+        self.assertEqual(
+            ColabMonitor._classify_colab_cmd(
+                "/Users/test/.local/bin/colab-run run -s gpu1 -- python3 train.py --alongside-run own1"
+            ),
+            ("runner", "run"),
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            now = int(time.time())
+            session = "multi-gpu"
+            (root / "sessions.json").write_text(
+                json.dumps({session: dict(name=session, endpoint="gpu-m1", accelerator="A100", variant="GPU")})
+            )
+            state = root / "state"
+            index = state / "parallel" / session
+            index.mkdir(parents=True)
+
+            # Owner stdout rolled past JSON lines; fallback `<local_out>/progress.json` + trailing slash on local_out
+            owner_out = root / "owner_exp"
+            owner_out.mkdir()
+            (owner_out / "progress.json").write_text(json.dumps({"step": 128, "tag": "main-train"}))
+            owner_log = root / "owner.log"
+            owner_log.write_text("plain training output line without json step\n")
+            (state / f"{session}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        run_id="owner1",
+                        phase="RUNNING",
+                        pid=os.getpid(),
+                        log_file=str(owner_log),
+                        local_out=str(owner_out) + "/",
+                        allocated_gpu="A100",
+                        started_epoch=now - 120,
+                        updated_epoch=now - 5,
+                        host_pulled_seq=2,
+                        gdrive_synced_seq=2,
+                        updated_utc=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+
+            # First launched child has hex prefix `ff...`, second has `00...` + null interval/started_epoch
+            t1_id = "ff99_trial_one"
+            t1_out = root / t1_id
+            t1_out.mkdir()
+            t1_id_payload = dict(session=session, owner="owner1", run_id=t1_id)
+            (t1_out / "parallel_run.json").write_text(json.dumps(t1_id_payload))
+            (t1_out / "progress.json").write_text(json.dumps({"step": 42}))
+            (index / f"{t1_id}.json").write_text(
+                json.dumps(
+                    dict(
+                        t1_id_payload,
+                        local_out=str(t1_out),
+                        name="ablation-a",
+                        started_epoch=now - 90,
+                        interval=60.0,
+                        sync="drive",
+                    )
+                )
+            )
+
+            t2_id = "0011_trial_two"
+            t2_out = root / t2_id
+            t2_out.mkdir()
+            t2_id_payload = dict(session=session, owner="owner1", run_id=t2_id)
+            (t2_out / "parallel_run.json").write_text(json.dumps(t2_id_payload))
+            (t2_out / "progress.json").write_text(json.dumps({"step": 15}))
+            (index / f"{t2_id}.json").write_text(
+                json.dumps(
+                    dict(
+                        t2_id_payload,
+                        local_out=str(t2_out),
+                        name="ablation-b",
+                        started_epoch=None,
+                        updated_epoch=now - 30,
+                        interval=None,
+                        sync="local",
+                    )
+                )
+            )
+
+            # Corrupt empty `{}` parallel_run.json must be rejected rather than treated as unmirrored
+            bad_empty_id = "bad_empty_identity"
+            bad_empty_out = root / bad_empty_id
+            bad_empty_out.mkdir()
+            (bad_empty_out / "parallel_run.json").write_text("{}")
+            (bad_empty_out / "progress.json").write_text(json.dumps({"step": 999}))
+            (index / f"{bad_empty_id}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        owner="owner1",
+                        run_id=bad_empty_id,
+                        local_out=str(bad_empty_out),
+                        started_epoch=now - 50,
+                    )
+                )
+            )
+
+            # Leaf symlink `local_out` must be rejected
+            real_target = root / "outside_dir"
+            real_target.mkdir()
+            sym_id = "symlink_escape"
+            sym_path = root / sym_id
+            os.symlink(real_target, sym_path)
+            (real_target / "parallel_run.json").write_text(
+                json.dumps(dict(session=session, owner="owner1", run_id=sym_id))
+            )
+            (index / f"{sym_id}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        owner="owner1",
+                        run_id=sym_id,
+                        local_out=str(sym_path),
+                        started_epoch=now - 40,
+                    )
+                )
+            )
+
+            # Boolean `exit_code: false` must NOT be treated as `exit_code == 0`, and missing `name` falls back to `out.parent.name`
+            bool_id = "zz_bool_exit"
+            bool_out = root / "bool_exp" / bool_id
+            bool_out.mkdir(parents=True)
+            bool_ident = dict(session=session, owner="owner1", run_id=bool_id)
+            (bool_out / "parallel_run.json").write_text(json.dumps(bool_ident))
+            (bool_out / f"_colab_run_manifest_{session}.json").write_text(
+                json.dumps({"run_id": bool_id, "exit_code": False})
+            )
+            (index / f"{bool_id}.json").write_text(
+                json.dumps(dict(bool_ident, local_out=str(bool_out), started_epoch=now - 10, sync="drive"))
+            )
+
+            mon = ColabMonitor(
+                cli_dir=tmpdir,
+                colab_dir=tmpdir,
+                cache_path=str(root / "cache.json"),
+                ledger_path=str(root / "ledger.jsonl"),
+                enable_cloud_probe=False,
+                colab_run_state_dir=str(state),
+            )
+            snap = mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now, ps_override="")
+            vm_tasks = snap["active_vms"][0]["tasks"]
+            self.assertEqual(
+                [(t["run_id"], t["name"], t["step"], t["phase"]) for t in vm_tasks],
+                [
+                    ("owner1", "main-train", 128, "running"),
+                    (t1_id, "ablation-a", 42, "running"),
+                    (t2_id, "ablation-b", 15, "running"),
+                    (bool_id, "bool_exp", None, "failed"),
+                ],
+            )
+
+            # CLI view renders multi-task summary cleanly
+            cli_out = render_cli_report(
+                {
+                    "generated_at": now,
+                    "elapsed_ms": 2,
+                    "window": "5h",
+                    "summary": {},
+                    "colab": snap,
+                    "threads": [],
+                    "models": [],
+                    "projects": [],
+                }
+            )
+            self.assertIn("tasks:3/4", cli_out)
+            self.assertIn("main-train", cli_out)
+            self.assertIn("ablation-a", cli_out)
+
+            # Mark t1 completed (`exit_code: 0`), then release owner VM while t2 has no completion manifest
+            (t1_out / f"_colab_run_manifest_{session}.json").write_text(
+                json.dumps({"run_id": t1_id, "session": session, "exit_code": 0, "missing_expected_files": []})
+            )
+            (root / "sessions.json").write_text("{}")
+            (state / f"{session}.json").write_text(
+                json.dumps(
+                    dict(
+                        session=session,
+                        run_id="owner1",
+                        phase="COMPLETED",
+                        exit_code=0,
+                        vm_released=True,
+                        local_out=str(owner_out),
+                        allocated_gpu="A100",
+                        started_epoch=now - 120,
+                        updated_epoch=now,
+                        finished_epoch=now,
+                        updated_utc=datetime.now(timezone.utc).isoformat(),
+                    )
+                )
+            )
+            ended_snap = mon.collect(threads=[], find_root_fn=None, window_seconds=0, now_sec=now + 5, ps_override="")
+            ended_tasks = {t["run_id"]: t["phase"] for t in ended_snap["agent_jobs_all"][0]["tasks"]}
+            self.assertEqual(ended_tasks["owner1"], "ended")
+            self.assertEqual(ended_tasks[t1_id], "done")
+            self.assertEqual(ended_tasks[t2_id], "lost")
+            self.assertEqual(ended_tasks[bool_id], "failed")
+
     def test_checkpoint_sync_is_not_experiment_completion(self) -> None:
         def job(lines, hb=None, **fields):
             record = dict(session="training", run_id="this-run", phase="RUNNING", substep="executing",
