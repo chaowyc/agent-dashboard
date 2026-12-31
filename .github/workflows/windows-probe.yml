@@ -1,0 +1,91 @@
+name: Native Windows compatibility probe
+on:
+  push:
+    branches: [ci/native-windows-probe]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      AGY_DASHBOARD_DATA_DIR: ${{ github.workspace }}/dashboard-data
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Skip only the startup guard in this disposable checkout
+        shell: python
+        run: |
+          from pathlib import Path
+          import sys
+          assert sys.platform == "win32"
+          path = Path("agy_dashboard/__main__.py")
+          source = path.read_text(encoding="utf-8")
+          start = source.index('    if sys.platform == "win32":')
+          end = source.index('    if args.mobile and', start)
+          assert 'raise SystemExit(2)' in source[start:end]
+          path.write_text(source[:start] + source[end:], encoding="utf-8")
+      - name: CLI with default console encoding
+        run: python dashboard.py --cli --no-quota
+      - name: CLI with UTF-8
+        if: ${{ !cancelled() }}
+        run: python -X utf8 dashboard.py --cli --no-quota
+      - name: JSON export
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import json, subprocess, sys
+          result = subprocess.check_output([sys.executable, "-X", "utf8", "dashboard.py", "--json", "--no-quota"], timeout=60)
+          assert isinstance(json.loads(result), dict)
+      - name: Start local server and check HTML and JSON endpoints
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import json, socket, subprocess, sys, time, traceback, urllib.request
+          host = "127.0.0.1"
+          port = 8795
+          server = subprocess.Popen([sys.executable, "-X", "utf8", "dashboard.py", "--host", host, "--port", str(port)])
+          failures = []
+          try:
+              for attempt in range(100):
+                  if server.poll() is not None:
+                      raise RuntimeError(f"Server exited with status {server.returncode}")
+                  try:
+                      with socket.create_connection((host, port), timeout=1):
+                          break
+                  except OSError:
+                      time.sleep(0.2)
+              else:
+                  raise TimeoutError("Server startup timed out")
+              for path in ["/", "/api/health", "/api/stats", "/api/fingerprint/overview", "/api/mcp-bridge/overview"]:
+                  try:
+                      with urllib.request.urlopen(f"http://{host}:{port}{path}", timeout=30) as response:
+                          body = response.read()
+                          assert response.status == 200
+                          if path == "/":
+                              assert b"<html" in body.lower()
+                          else:
+                              assert isinstance(json.loads(body), dict)
+                          print(path, response.status, len(body))
+                  except Exception:
+                      failures.append(path)
+                      traceback.print_exc()
+              assert not failures, failures
+          finally:
+              server.kill()
+              server.wait(timeout=10)
+      - name: Core unit suite
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests -v
+      - name: Node suite
+        if: ${{ !cancelled() }}
+        run: node --test tests/test_stats_refresh.mjs tests/test_mcp_bridge.mjs tests/test_fingerprint.mjs integrations/feishu/deepseek/plugin.test.js
